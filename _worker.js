@@ -4,16 +4,31 @@
 
 import { checkRateLimit, cleanupOldData } from './rate-limiter.js';
 import { handleUpload } from './upload-handler.js';
-import { addCorsHeaders, escapeHtml } from './utils.js';
-import { renderHTML, renderApiDocs } from './html-templates.js';
+import { addCorsHeaders } from './utils.js';
+import { renderHTML, renderApiDocs, renderMediaTag } from './html-templates.js';
+
+export { MediaConverter } from './media-container.js';
 
 // ==============================
 // 전역: 중복 요청 관리 Map
 // ==============================
 const requestsInProgress = {};
+const CSP_POLICY = "default-src * chrome-extension: 'unsafe-inline' 'unsafe-eval' data: blob:; img-src * chrome-extension: data: blob:; media-src * chrome-extension: data: blob:;";
 
 export default {
   async fetch(request, env, ctx) {
+    const response = await handleRequest.call(this, request, env, ctx);
+    const headers = new Headers(response.headers);
+    headers.set('Content-Security-Policy', CSP_POLICY);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers
+    });
+  }
+};
+
+async function handleRequest(request, env, ctx) {
     // 주기적으로 메모리 정리 (10분마다)
     const now = Date.now();
     if (!this.lastCleanup || now - this.lastCleanup > 600000) {
@@ -61,8 +76,7 @@ export default {
 
     // 5) 그 외 => 기본 정적 에셋
     return env.ASSETS.fetch(request);
-  }
-};
+}
 
 /**
  * POST 업로드 요청 처리 함수
@@ -216,12 +230,7 @@ async function handleGetRequest(request, env, url) {
     
     let mediaTags = "";
     for (const { code, object } of objects) {
-      const safeCode = escapeHtml(code);
-      if (object && object.httpMetadata?.contentType?.startsWith('video/')) {
-        mediaTags += `<video src="https://${url.host}/${safeCode}?raw=1" controls preload="auto"></video>\n`;
-      } else {
-        mediaTags += `<img src="https://${url.host}/${safeCode}?raw=1" alt="Uploaded Media">\n`;
-      }
+      mediaTags += renderMediaTag(code, object ? object.httpMetadata?.contentType : 'image/png', url.host);
     }
     
     return new Response(renderHTML(mediaTags, url.host), {
@@ -283,13 +292,7 @@ async function handleGetRequest(request, env, url) {
       const object = await env.IMAGES.get(key);
       if (!object) return new Response('Not Found', { status: 404 });
       
-      let mediaTag = "";
-      const safeKey = escapeHtml(key);
-      if (object.httpMetadata?.contentType?.startsWith('video/')) {
-        mediaTag = `<video src="https://${url.host}/${safeKey}?raw=1" controls preload="auto"></video>\n`;
-      } else {
-        mediaTag = `<img src="https://${url.host}/${safeKey}?raw=1" alt="Uploaded Media">\n`;
-      }
+      const mediaTag = renderMediaTag(key, object.httpMetadata?.contentType, url.host);
       return new Response(renderHTML(mediaTag, url.host), {
         headers: { 'Content-Type': 'text/html; charset=UTF-8' }
       });

@@ -5,6 +5,51 @@
 import { handleImageCensorship, handleVideoCensorship } from './censorship.js';
 import { generateUniqueCode } from './utils.js';
 
+// 확장자 → MIME 매핑 (브라우저가 MIME을 비워 보내거나 application/octet-stream으로 보낼 때의 폴백)
+const IMAGE_EXTENSION_TYPES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+  avif: 'image/avif', heic: 'image/heic', heif: 'image/heif', jxl: 'image/jxl', bmp: 'image/bmp',
+  tif: 'image/tiff', tiff: 'image/tiff', ico: 'image/x-icon', svg: 'image/svg+xml', psd: 'image/vnd.adobe.photoshop'
+};
+const VIDEO_EXTENSION_TYPES = {
+  mp4: 'video/mp4', m4v: 'video/x-m4v', webm: 'video/webm', ogg: 'video/ogg', ogv: 'video/ogg',
+  avi: 'video/x-msvideo', mov: 'video/quicktime', mkv: 'video/x-matroska', flv: 'video/x-flv',
+  wmv: 'video/x-ms-wmv', ts: 'video/mp2t', mts: 'video/mp2t', m2ts: 'video/mp2t',
+  '3gp': 'video/3gpp', '3g2': 'video/3gpp2', mpg: 'video/mpeg', mpeg: 'video/mpeg'
+};
+const AUDIO_EXTENSION_TYPES = ['mp3', 'wav', 'flac', 'm4a', 'aac', 'opus'];
+const GENERIC_TYPES = ['', 'application/octet-stream'];
+
+// 파일 1개당 업로드 상한
+const MAX_FILE_BYTES = 500 * 1024 * 1024;
+
+function fileExtension(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(name || '');
+  return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * 업로드 파일을 image / video / audio / unsupported 로 분류하고 저장용 contentType을 정한다
+ * @param {File} file
+ * @returns {{kind:string, contentType:string}} - kind: 'image'|'video'|'audio'|'unsupported'
+ */
+function classifyUploadFile(file) {
+  const type = (file.type || '').toLowerCase();
+  const extension = fileExtension(file.name);
+
+  if (type.startsWith('image/')) return { kind: 'image', contentType: type };
+  if (type.startsWith('video/')) return { kind: 'video', contentType: type };
+  if (type.startsWith('audio/')) return { kind: 'audio', contentType: type };
+
+  // MIME이 비었거나 범용 값이면 확장자로 판단한다
+  if (GENERIC_TYPES.includes(type)) {
+    if (IMAGE_EXTENSION_TYPES[extension]) return { kind: 'image', contentType: IMAGE_EXTENSION_TYPES[extension] };
+    if (VIDEO_EXTENSION_TYPES[extension]) return { kind: 'video', contentType: VIDEO_EXTENSION_TYPES[extension] };
+    if (AUDIO_EXTENSION_TYPES.includes(extension)) return { kind: 'audio', contentType: `audio/${extension}` };
+  }
+
+  return { kind: 'unsupported', contentType: type };
+}
 /**
  * 메인 업로드 처리 함수
  * @param {Request} request - 요청 객체
@@ -23,26 +68,31 @@ export async function handleUpload(request, env) {
     });
   }
 
-  const allowedImageTypes = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-  const allowedVideoTypes = ["video/mp4", "video/webm", "video/ogg", "video/x-msvideo", "video/avi", "video/msvideo", "video/quicktime"];
+  // 1개 파일당 500MB 상한
   for (const file of files) {
-    if (file.type.startsWith('image/')) {
-      if (!allowedImageTypes.includes(file.type)) {
-        return new Response(JSON.stringify({ success: false, error: '지원하지 않는 이미지 형식입니다.' }), {
-          status: 400, headers: { 'Content-Type': 'application/json' }
-        });
-      }
-    } else if (file.type.startsWith('video/')) {
-      if (!allowedVideoTypes.includes(file.type)) {
-        return new Response(JSON.stringify({ success: false, error: '지원하지 않는 동영상 형식입니다.' }), {
-          status: 400, headers: { 'Content-Type': 'application/json' }
-        });
-      }
-    } else {
-      return new Response(JSON.stringify({ success: false, error: '지원하지 않는 파일 형식입니다.' }), {
+    if (file.size > MAX_FILE_BYTES) {
+      return new Response(JSON.stringify({ success: false, error: '파일 크기가 500MB를 초과하여 업로드할 수 없습니다.' }), {
         status: 400, headers: { 'Content-Type': 'application/json' }
       });
     }
+  }
+
+  // 이미지/영상이면 모든 형식 허용. 검열 입력 변환은 컨테이너(MediaConverter)가 수행한다.
+  // MIME이 비었거나 application/octet-stream이면 확장자로 분류한다.
+  const classified = new Map();
+  for (const file of files) {
+    const { kind, contentType } = classifyUploadFile(file);
+    if (kind === 'audio') {
+      return new Response(JSON.stringify({ success: false, error: '오디오 파일은 지원하지 않습니다. 이미지 또는 영상 파일을 업로드해주세요.' }), {
+        status: 400, headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    if (kind === 'unsupported') {
+      return new Response(JSON.stringify({ success: false, error: '이미지 또는 영상 파일만 업로드할 수 있습니다.' }), {
+        status: 400, headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    classified.set(file, { kind, contentType });
   }
 
   // 1) 검열 - 다중 업로드시 실패한 파일 수집, 단일 업로드시 즉시 중단
@@ -52,10 +102,12 @@ export async function handleUpload(request, env) {
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
-    console.log(`[검열 진행] ${i + 1}/${files.length} - ${file.name || 'Unknown'}, ${file.type}, ${(file.size / 1024 / 1024).toFixed(2)}MB`);
+    console.log(`[검열 진행] ${i + 1}/${files.length} - ${file.name || 'Unknown'}, ${classified.get(file).kind}, ${(file.size / 1024 / 1024).toFixed(2)}MB`);
 
     try {
-      const r = file.type.startsWith('image/')
+      // 분류된 kind 기준으로 검열 경로 선택 (MIME이 비어 있어도 확장자 분류 결과를 따른다)
+      const { kind } = classified.get(file);
+      const r = kind === 'image'
         ? await handleImageCensorship(file, env)
         : await handleVideoCensorship(file, env);
 
@@ -87,7 +139,7 @@ export async function handleUpload(request, env) {
         }
       } else {
         console.log(`[검열 통과] ${i + 1}번째 파일 검열 통과`);
-        validFiles.push({ file, index: i + 1 });
+        validFiles.push({ file, index: i + 1, contentType: classified.get(file).contentType });
       }
     } catch (e) {
       console.log(`[검열 오류] ${i + 1}번째 파일 검열 중 오류:`, e);
@@ -135,7 +187,7 @@ export async function handleUpload(request, env) {
       }
       console.log(`[R2 업로드] 커스텀 이름으로 업로드 시작: ${customName}`);
       await env.IMAGES.put(customName, validFiles[0].file.stream(), {
-        httpMetadata: { contentType: validFiles[0].file.type },
+        httpMetadata: { contentType: validFiles[0].contentType },
         size: validFiles[0].file.size
       });
       codes.push(customName);
@@ -155,12 +207,12 @@ export async function handleUpload(request, env) {
   } else {
     console.log(`[R2 업로드] ${validFiles.length}개 파일 업로드 시작`);
     for (let i = 0; i < validFiles.length; i++) {
-      const { file, index } = validFiles[i];
+      const { file, index, contentType } = validFiles[i];
       try {
         console.log(`[R2 업로드] ${i + 1}/${validFiles.length} - ${file.name || 'Unknown'} 업로드 중...`);
         const code = await generateUniqueCode(env);
         await env.IMAGES.put(code, file.stream(), {
-          httpMetadata: { contentType: file.type },
+          httpMetadata: { contentType },
           size: file.size
         });
         codes.push(code);

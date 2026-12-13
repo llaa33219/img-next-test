@@ -2,6 +2,48 @@
 // HTML 템플릿 렌더링
 // ==============================
 
+import { escapeHtml } from './utils.js';
+
+const DISPLAYABLE_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'image/svg+xml',
+  'image/vnd.microsoft.icon',
+  'image/x-icon'
+]);
+
+const DISPLAYABLE_VIDEO_TYPES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/ogg',
+  'video/quicktime'
+]);
+
+/**
+ * 미디어 콘텐츠 타입에 따른 HTML 태그 렌더링
+ * @param {string} code - 파일 코드
+ * @param {string} contentType - MIME 타입
+ * @param {string} host - 호스트명
+ * @returns {string} - 미디어 HTML 태그 또는 다운로드 폴백
+ */
+export function renderMediaTag(code, contentType, host) {
+  const type = (contentType || '').split(';')[0].trim().toLowerCase();
+  const safeHost = escapeHtml(host);
+  const safeCode = escapeHtml(code);
+
+  if (DISPLAYABLE_IMAGE_TYPES.has(type)) {
+    return `<img src="https://${safeHost}/${safeCode}?raw=1" alt="Uploaded Media">\n`;
+  }
+  if (DISPLAYABLE_VIDEO_TYPES.has(type)) {
+    return `<video src="https://${safeHost}/${safeCode}?raw=1" controls preload="auto"></video>\n`;
+  }
+  return `<div class="media-fallback"><p>이 형식은 브라우저에서 바로 표시되지 않습니다.</p><a href="https://${safeHost}/${safeCode}?raw=1" download>원본 다운로드 (${escapeHtml(contentType || 'application/octet-stream')})</a></div>\n`;
+}
+
 /**
  * 최종 HTML 렌더링
  * @param {string} mediaTags - 미디어 태그들 (img/video)
@@ -301,6 +343,11 @@ export function renderHTML(mediaTags, host) {
     }
     .custom-context-menu button:hover {
       background: #eee;
+    }
+    .media-fallback {
+      text-align: center;
+      margin: 20px auto;
+      font-size: 16px;
     }
   </style>
   <link rel="stylesheet" href="https://llaa33219.github.io/BLOUplayer/videoPlayer.css">
@@ -749,8 +796,9 @@ export function renderApiDocs(host) {
     
     <h4>지원 파일 형식</h4>
     <ul>
-      <li>이미지: JPEG, PNG, GIF, WEBP</li>
-      <li>동영상: MP4, WEBM, OGG, AVI</li>
+      <li>이미지: JPEG, PNG, GIF, WebP, AVIF, HEIC/HEIF, JPEG XL, TIFF, BMP, SVG 등 모든 이미지 형식</li>
+      <li>동영상: MP4, WebM, MOV, AVI, MKV 등 모든 동영상 형식 (오디오 전용 파일 제외)</li>
+      <li>파일당 최대 500MB</li>
     </ul>
     
     <h4>응답</h4>

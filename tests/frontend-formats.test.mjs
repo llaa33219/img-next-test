@@ -1,0 +1,123 @@
+// 뷰어 미디어 태그 렌더링, API 문서, 프런트엔드/워커 소스 형식 지원 테스트
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { renderMediaTag, renderHTML, renderApiDocs } from '../html-templates.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+
+let passed = 0, failed = 0;
+function check(name, cond, extra = '') {
+  if (cond) { passed++; console.log(`  PASS  ${name}`); }
+  else { failed++; console.log(`  FAIL  ${name} ${extra}`); }
+}
+
+// --- 1. renderMediaTag 테스트 ---
+console.log('\n[1] renderMediaTag');
+{
+  const jpeg = renderMediaTag('abc123', 'image/jpeg', 'example.com');
+  check('image/jpeg → <img', jpeg.startsWith('<img ') && jpeg.includes('https://example.com/abc123?raw=1'), jpeg);
+
+  const mp4 = renderMediaTag('vid1', 'video/mp4', 'example.com');
+  check('video/mp4 → <video', mp4.startsWith('<video ') && mp4.includes('https://example.com/vid1?raw=1'), mp4);
+
+  const webm = renderMediaTag('vid2', 'video/webm', 'example.com');
+  check('video/webm → <video', webm.startsWith('<video ') && webm.includes('https://example.com/vid2?raw=1'), webm);
+
+  const heic = renderMediaTag('pic1', 'image/heic', 'example.com');
+  check('image/heic → media-fallback + download', heic.includes('media-fallback') && heic.includes('download') && heic.includes('https://example.com/pic1?raw=1'), heic);
+
+  const jxl = renderMediaTag('pic2', 'image/jxl', 'example.com');
+  check('image/jxl → fallback', jxl.includes('media-fallback') && jxl.includes('download'), jxl);
+
+  const avi = renderMediaTag('vid3', 'video/x-msvideo', 'example.com');
+  check('video/x-msvideo → fallback', avi.includes('media-fallback') && avi.includes('download'), avi);
+
+  const mkv = renderMediaTag('vid4', 'video/x-matroska', 'example.com');
+  check('video/x-matroska → fallback', mkv.includes('media-fallback') && mkv.includes('download'), mkv);
+
+  const svg = renderMediaTag('vec1', 'image/svg+xml', 'example.com');
+  check('image/svg+xml → <img', svg.startsWith('<img ') && svg.includes('https://example.com/vec1?raw=1'), svg);
+
+  const xss = renderMediaTag('<script>', 'image/png', 'example.com');
+  check('XSS code 이스케이프 (&lt;script&gt;)', xss.includes('&lt;script&gt;') && !xss.includes('<script>'), xss);
+
+  const normalized = renderMediaTag('norm1', 'IMAGE/PNG; charset=x', 'example.com');
+  check('contentType 대문자/파라미터 정규화 → <img', normalized.startsWith('<img ') && normalized.includes('https://example.com/norm1?raw=1'), normalized);
+}
+
+// --- 2. renderApiDocs 테스트 ---
+console.log('\n[2] renderApiDocs');
+{
+  const docs = renderApiDocs('host');
+  check("'모든 이미지 형식' 포함", docs.includes('모든 이미지 형식'));
+  check("'모든 동영상 형식' 포함", docs.includes('모든 동영상 형식'));
+  check("'500MB' 포함", docs.includes('500MB'));
+  check("옛 한정 목록('이미지: JPEG, PNG, GIF, WEBP') 부재", !docs.includes('이미지: JPEG, PNG, GIF, WEBP'));
+}
+
+// --- 3. 소스 파일 검사 ---
+console.log('\n[3] 소스 파일 검사');
+{
+  const scriptMin = fs.readFileSync(path.join(rootDir, 'script.min.js'), 'utf8');
+  const compressMatches = scriptMin.match(/용량 조정/g) || [];
+  check("script.min.js에 '용량 조정' 0건", compressMatches.length === 0, `count=${compressMatches.length}`);
+
+  const indexHtml = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
+  const acceptMatch = indexHtml.match(/accept="([^"]*)"/);
+  check("index.html accept에 '.heic' 포함", Boolean(acceptMatch && acceptMatch[1].includes('.heic')), acceptMatch ? acceptMatch[1] : 'no accept');
+
+  const workerJs = fs.readFileSync(path.join(rootDir, '_worker.js'), 'utf8');
+  check('_worker.js에 "export { MediaConverter }" 존재', workerJs.includes('export { MediaConverter }'));
+}
+
+// --- 4. renderHTML 테스트 ---
+console.log('\n[4] renderHTML');
+{
+  const html = renderHTML('<img>', 'host');
+  check('renderHTML 문자열 반환', typeof html === 'string' && html.includes('<img>'));
+  check('.media-fallback CSS 포함', html.includes('.media-fallback'));
+}
+
+// --- 5. Cloudflare Workers 전환 설정 검사 ---
+console.log('\n[5] Cloudflare Workers 전환 설정');
+{
+  const wranglerConfig = fs.readFileSync(path.join(rootDir, 'wrangler.jsonc'), 'utf8');
+  check('wrangler.jsonc에 "binding": "ASSETS" 포함', wranglerConfig.includes('"binding": "ASSETS"'));
+  check('wrangler.jsonc에 "run_worker_first": true 포함', wranglerConfig.includes('"run_worker_first": true'));
+  check('wrangler.jsonc에 "bucket_name": "my-image-bucket" 포함', wranglerConfig.includes('"bucket_name": "my-image-bucket"'));
+
+  const assetsIgnorePath = path.join(rootDir, '.assetsignore');
+  const assetsIgnoreExists = fs.existsSync(assetsIgnorePath);
+  check('.assetsignore 파일 존재', assetsIgnoreExists);
+  if (assetsIgnoreExists) {
+    const assetsIgnoreLines = fs.readFileSync(assetsIgnorePath, 'utf8')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    check(".assetsignore에 '_worker.js' 포함", assetsIgnoreLines.includes('_worker.js'));
+    check(".assetsignore에 'container/' 포함", assetsIgnoreLines.includes('container/'));
+    check(".assetsignore에 'tests/' 포함", assetsIgnoreLines.includes('tests/'));
+    check(".assetsignore에 'index.html' 미포함", !assetsIgnoreLines.includes('index.html'));
+    check(".assetsignore에 'script.min.js' 미포함", !assetsIgnoreLines.includes('script.min.js'));
+  }
+
+  const workerJs = fs.readFileSync(path.join(rootDir, '_worker.js'), 'utf8');
+  check("_worker.js에 'Content-Security-Policy' 포함", workerJs.includes('Content-Security-Policy'));
+  const workerCspMatch = workerJs.match(/const\s+CSP_POLICY\s*=\s*"([^"]+)"/);
+  check('_worker.js에 CSP_POLICY 상수 존재', Boolean(workerCspMatch));
+
+  const headersFile = fs.readFileSync(path.join(rootDir, '_headers'), 'utf8');
+  const headersCspMatch = headersFile.match(/Content-Security-Policy:\s*(.+)/);
+  const headersCsp = headersCspMatch ? headersCspMatch[1].trim() : null;
+  const workerCsp = workerCspMatch ? workerCspMatch[1] : null;
+  check(
+    '_headers와 _worker.js CSP_POLICY 값 일치',
+    Boolean(headersCsp && workerCsp && headersCsp === workerCsp),
+    `headers=${JSON.stringify(headersCsp)} worker=${JSON.stringify(workerCsp)}`
+  );
+}
+
+console.log(`\n===== ${passed} passed, ${failed} failed =====`);
+process.exit(failed ? 1 : 0);
