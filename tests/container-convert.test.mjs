@@ -236,6 +236,52 @@ try {
     check("code='unsupported'", r.json?.code === 'unsupported', String(r.json?.code));
   }
 
+  // [11] 300초 대용량(1080p, ~111MiB) 영상 -> 전 파트 <=50초, <=14MiB, 합산 ~=300초
+  //      회귀 방지: -force_key_frames expr 방식은 긴 영상에서 키프레임이 늦게 찍혀 58초 파트가 나왔다(부모 실측).
+  console.log('\n[11] 300초 대용량 영상 -> 분할 변환');
+  {
+    const big300 = join(work, 'big300.mp4');
+    const t0 = Date.now();
+    ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=duration=300:size=1920x1080:rate=30',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=300',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '300', '-b:v', '3000k', '-maxrate', '3000k', '-bufsize', '6000k',
+      '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-shortest', big300]);
+    const bigSize = (await readFile(big300)).length;
+    console.log(`        생성 ${(Date.now() - t0) / 1000}s, ${bigSize} bytes`);
+    check('입력이 100MiB 이상', bigSize >= 100 * 1024 * 1024, String(bigSize));
+
+    const t1 = Date.now();
+    const r = await postConvert({ mode: 'censor-video' }, big300, 'video/mp4');
+    console.log(`        변환 ${(Date.now() - t1) / 1000}s, status=${r.status}`);
+    check('status 200', r.status === 200, r.status + ' ' + r.text.slice(0, 300));
+    check('success=true', r.json?.success === true);
+    check("kind='video'", r.json?.kind === 'video');
+    const parts = r.json?.parts ?? [];
+    check('parts >= 6', parts.length >= 6, String(parts.length));
+    let sum = 0;
+    let allDurOk = true, allBytes = true, allBytesField = true, allDurField = true;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      const out = join(work, `part11-${i}.mp4`);
+      await writeFile(out, Buffer.from(p.base64, 'base64'));
+      const info = probe(out);
+      const dur = Number(info.format.duration);
+      const size = (await readFile(out)).length;
+      console.log(`        part${i}: dur=${dur} bytes=${size}`);
+      sum += dur;
+      if (!(dur <= 50)) allDurOk = false;
+      if (!(size <= 14 * 1024 * 1024)) allBytes = false;
+      if (p.bytes !== size) allBytesField = false;
+      if (p.duration === null || Math.abs(p.duration - dur) > 0.05) allDurField = false;
+    }
+    check('각 파트 duration <= 50', allDurOk);
+    check('각 파트 bytes <= 14MiB', allBytes);
+    check('응답 bytes 가 실제 크기와 일치', allBytesField);
+    check('응답 duration 이 ffprobe 실측과 일치', allDurField);
+    check('파트 합산 >= 298초', sum >= 298, String(sum));
+    check('파트 합산 <= 302초', sum <= 302, String(sum));
+  }
+
   exitCode = failed ? 1 : 0;
 } catch (err) {
   failed++;

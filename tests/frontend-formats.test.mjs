@@ -63,6 +63,9 @@ console.log('\n[3] 소스 파일 검사');
   const scriptMin = fs.readFileSync(path.join(rootDir, 'script.min.js'), 'utf8');
   const compressMatches = scriptMin.match(/용량 조정/g) || [];
   check("script.min.js에 '용량 조정' 0건", compressMatches.length === 0, `count=${compressMatches.length}`);
+  check("script.min.js: response.json() 직접 호출 부재", !/response\s*\.\s*json\s*\(/.test(scriptMin));
+  check("script.min.js: 비JSON 응답을 위한 JSON.parse 사용", /JSON\s*\.\s*parse\s*\(/.test(scriptMin));
+  check("script.min.js: 상태코드 413 분기 존재", /response\s*\.\s*status\s*===\s*413\b/.test(scriptMin));
 
   const indexHtml = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
   const acceptMatch = indexHtml.match(/accept="([^"]*)"/);

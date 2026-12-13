@@ -677,11 +677,12 @@ async function convertVideo(inputPath, inputSize, targetBytes, maxSeconds, signa
   //    해상도 캡 1280, 비트레이트 캡으로 파트당 targetBytes(기본 14MiB) 를 보장
   //    50초 x (2000k + 96k) / 8 ~= 13.1MB
   //    libx264 는 홀수 폭을 거부하므로 폭을 짝수로 내린다: min(1280, trunc(iw/2)*2)
-  //    세그먼트 경계에 키프레임을 강제해 파트 길이가 maxSeconds 를 넘지 않게 한다
+  //    GOP 를 30프레임으로 고정(-g 30 -keyint_min 30 -sc_threshold 0)하고 세그먼트 시간을 여유 있게 잡아
+  //    세그먼트 경계가 키프레임에 맞춰지더라도 모든 파트가 maxSeconds 를 넘지 않게 한다
   if (!TOOLS.ffmpeg) throw new HttpError(500, 'internal', '서버에 영상 변환 도구가 없어 처리할 수 없습니다.');
-  // 세그먼트 시간은 maxSeconds 보다 0.25초 짧게 잡는다. mp4 의 format.duration 은 마지막 프레임 표시 길이만큼
-  // 분할 시점보다 길어지는데(실측 +0.02 ~ +0.07s), 여유를 두면 실측이 maxSeconds 이하로 떨어진다(실측).
-  const segTime = Math.max(1, maxSeconds - 0.25);
+  // GOP 고정(30프레임: 30fps 기준 1초, 15fps 기준 2초) 오차와 mp4 마지막 프레임 표시 길이(+0.02~+0.07s)를 감안해
+  // maxSeconds 보다 2초 짧게 분할한다(짧은 maxSeconds 에서도 최소 1초 보장).
+  const segTime = Math.max(1, maxSeconds - 2);
   const outPattern = join(workDir, 'out%03d.mp4');
   const r = await run('ffmpeg', [
     '-nostdin', '-v', 'error', '-y',
@@ -694,15 +695,18 @@ async function convertVideo(inputPath, inputSize, targetBytes, maxSeconds, signa
     '-b:v', '1800k',
     '-maxrate', '2000k',
     '-bufsize', '4000k',
+    '-g', '30',
+    '-keyint_min', '30',
+    '-sc_threshold', '0',
     '-pix_fmt', 'yuv420p',
     '-vf', "scale='min(1280\\,trunc(iw/2)*2)':-2",
     '-c:a', 'aac',
     '-b:a', '96k',
     '-ac', '2',
-    '-movflags', '+faststart',
     '-f', 'segment',
-    '-segment_time', segTime,
-    '-force_key_frames', `expr:gte(t,n_forced*${segTime})`,
+    '-segment_format', 'mp4',
+    '-segment_format_options', 'movflags=+faststart',
+    '-segment_time', String(segTime),
     '-reset_timestamps', '1',
     outPattern,
   ], { timeoutMs: CONVERT_TIMEOUT_MS, signal, cwd: workDir });
