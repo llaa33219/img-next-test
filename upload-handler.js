@@ -297,8 +297,8 @@ export async function handleUpload(request, env) {
 //         마지막 청크에만 필수 — X-File-Name, X-File-Type(MIME), X-File-Size(전체 바이트),
 //         선택 — X-Custom-Name
 //   응답: 중간 청크 {success, received, total} / 마지막 청크는 기존 /upload 응답과 동일 형태
-// 청크는 R2 임시 키 `_chunk/{uploadId}/{index}`에 스트리밍 저장되고, 마지막 청크에서
-// 순서대로 이어붙인 조립 스트림으로 검열 → 최종 저장한다. 청크 본문은 절대 메모리에 적재하지 않는다.
+// 청크(≤50MB)는 버퍼링해 R2 임시 키 `_chunk/{uploadId}/{index}`에 저장하고(R2 put은 길이 미지정 스트림 거부),
+// 마지막 청크에서 순서대로 이어붙인 조립 스트림으로 검열 → 최종 저장한다(대용량 조립·최종 저장은 스트리밍 유지).
 
 /**
  * 청크 헤더를 검증해 파싱한다
@@ -419,9 +419,20 @@ export async function handleChunkUpload(request, env) {
     return chunkJson({ success: false, error: '청크 크기가 50MB를 초과하여 업로드할 수 없습니다.' }, 413);
   }
 
-  // 청크 본문을 R2 에 스트리밍 저장 (메모리 적재 금지)
+  // 청크(≤50MB)만 버퍼링해 R2 에 저장 (조립은 스트리밍 유지)
+  // 브라우저가 Content-Length 없이 chunked 로 전송하면 R2 put(key, ReadableStream)이 TypeError 를 던진다.
+  let buf;
   try {
-    await env.IMAGES.put(chunkKey(uploadId, index), request.body, {
+    buf = await request.arrayBuffer();
+  } catch (e) {
+    console.log(`[청크 업로드] 본문 읽기 실패 uploadId=${uploadId} index=${index}:`, e);
+    return chunkJson({ success: false, error: `청크 저장 실패: ${e.message}` }, 500);
+  }
+  if (buf.byteLength > CHUNK_MAX_BYTES) {
+    return chunkJson({ success: false, error: '청크 크기가 50MB를 초과하여 업로드할 수 없습니다.' }, 413);
+  }
+  try {
+    await env.IMAGES.put(chunkKey(uploadId, index), buf, {
       httpMetadata: { contentType: 'application/octet-stream' }
     });
   } catch (e) {

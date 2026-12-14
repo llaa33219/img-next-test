@@ -1,6 +1,7 @@
 // 청크 업로드 테스트 — POST /upload/chunk 프로토콜 (handleChunkUpload 직접 호출)
 // 각 청크는 1KB 로 작게 — 프로토콜/조립/검열/정리 흐름 검증이 목적. 실대용량은 E2E 에서.
-// 목 구성: env.IMAGES(R2) 메모리 목(get/put/head/delete, put 은 스트림을 소비해 저장),
+// 목 구성: env.IMAGES(R2) 메모리 목(get/put/head/delete, put 은 ArrayBuffer/Uint8Array 와 길이가 알려진 스트림만 저장 —
+//         실제 R2 와 같이 길이를 알 수 없는 요청 본문 스트림이면 TypeError 를 던진다),
 //         env.AI 목, env.MEDIA_CONVERTER 목(실제 컨테이너처럼 multipart 본문을 파싱해 file 파트를 읽는다).
 import { handleChunkUpload } from '../upload-handler.js';
 import { convertForCensorship } from '../media-converter.js';
@@ -13,6 +14,11 @@ const oneBad  = () => ({ ...allFalse(), nudity: { type: 'noul', noul: 0.99 } });
 
 let passed=0, failed=0;
 const check=(n,c,e='')=>{ c?(passed++,console.log('  PASS  '+n)):(failed++,console.log('  FAIL  '+n+' '+e)); };
+
+// 길이를 알 수 없는 스트림 목록 — 브라우저 fetch 가 Blob 본문을 Content-Length 없이(chunked) 보내면
+// Worker 의 request.body 는 길이를 알 수 없고, 실제 R2 put 은 그런 스트림을 TypeError 로 거부한다.
+// chunkRequest 의 본문 스트림이 여기 등록되어 목 R2 가 동일하게 거부한다(수정 전 코드의 put(request.body) 는 실패).
+const unknownLengthStreams = new WeakSet();
 
 // --- R2 메모리 목: 실제 R2 계약과 동일 — get().body 는 ReadableStream<Uint8Array>, head() 는 size ---
 function mockR2({ failBatchOfSize = 0 } = {}) {
@@ -33,6 +39,11 @@ function mockR2({ failBatchOfSize = 0 } = {}) {
       return e ? { key, size: e.body.length, httpMetadata: e.httpMetadata } : null;
     },
     put: async (key, body, opts) => {
+      // 실제 R2 계약: ReadableStream 은 길이가 알려져야 한다(요청 본문이 Content-Length 없이 chunked 로
+      // 도착하면 길이를 알 수 없다). 목은 unknownLengthStreams 에 등록된 스트림을 그런 경우로 보고 거부한다.
+      if (body && typeof body.getReader === 'function' && unknownLengthStreams.has(body)) {
+        throw new TypeError('Provided readable stream must have a known length');
+      }
       const buf = Buffer.from(await new Response(body).arrayBuffer());
       store.set(key, { key, body: buf, size: buf.length, httpMetadata: opts?.httpMetadata ?? {}, sizeOpt: opts?.size });
       return { key, size: buf.length };
@@ -162,13 +173,15 @@ function makeEnv({ answerFactory, failFor, r2FailBatchOfSize, workersFormData } 
 }
 
 // 청크 요청 생성 — 본문은 request.body 스트림 그대로 (multipart 아님)
-function chunkRequest({ uploadId, index, total, bytes, fileName, fileType, fileSize, customName, host = 'img.example' }) {
+// 기본값은 Content-Length 없는 길이 미지정 본문(브라우저 chunked 전송과 같은 상황). knownLength:true 면 길이가 알려진 본문.
+function chunkRequest({ uploadId, index, total, bytes, fileName, fileType, fileSize, customName, host = 'img.example', knownLength = false }) {
   const headers = { 'X-Upload-Id': uploadId, 'X-Chunk-Index': String(index), 'X-Chunk-Total': String(total), 'host': host };
   if (fileName !== undefined) headers['X-File-Name'] = fileName;
   if (fileType !== undefined) headers['X-File-Type'] = fileType;
   if (fileSize !== undefined) headers['X-File-Size'] = String(fileSize);
   if (customName !== undefined) headers['X-Custom-Name'] = customName;
-  return new Request('https://img.example/upload/chunk', {
+  if (knownLength) headers['Content-Length'] = String(bytes.length);
+  const req = new Request('https://img.example/upload/chunk', {
     method: 'POST',
     headers,
     duplex: 'half',
@@ -176,6 +189,9 @@ function chunkRequest({ uploadId, index, total, bytes, fileName, fileType, fileS
       start(c) { c.enqueue(new Uint8Array(bytes)); c.close(); }
     })
   });
+  // Content-Length 없는 본문은 길이를 알 수 없다 → 목 R2 가 실제 R2 처럼 거부하도록 등록
+  if (!knownLength) unknownLengthStreams.add(req.body);
+  return req;
 }
 
 const UID = 'a1b2c3d4-e5f6-7890';
@@ -306,6 +322,83 @@ console.log('\n[C5] 총 크기 10GB 초과(헤더로) → 400');
   const body = await r.json();
   check('청크 50MB 초과(Content-Length) → 거부', r.status === 413 && body.success === false, JSON.stringify(body));
   check('R2 미저장', env.__r2.store.size === 0, String(env.__r2.store.size));
+}
+
+console.log('\n[C24] 길이를 알 수 없는 청크 본문(Content-Length 없는 chunked 스트림) → 저장 성공');
+// 회귀 대상 버그: R2 put(key, ReadableStream) 은 길이가 알려진 스트림만 받는다. 브라우저 fetch 가 청크를
+// Content-Length 없이 보내면 request.body 의 길이를 알 수 없어 put 이 TypeError 를 던졌고, 청크 저장이
+// 실패해 마지막 청크에서 "누락된 청크: 0번" 으로 나타났다. 목 R2 는 unknownLengthStreams 의 본문을 거부한다.
+{
+  const env = makeEnv();
+  const parts = makeParts(3);
+  let r, body;
+  for (let i = 0; i < 3; i++) {
+    const isLast = i === 2;
+    const req = chunkRequest({
+      uploadId: UID, index: i, total: 3, bytes: parts[i],
+      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB } : {})
+    });
+    check(`청크 ${i} 본문은 Content-Length 없는 길이 미지정 스트림`, req.headers.get('Content-Length') === null && unknownLengthStreams.has(req.body));
+    r = await handleChunkUpload(req, env);
+    body = await r.json();
+    if (!isLast) check(`청크 ${i} → 200 {success:true, received:${i + 1}, total:3}`, r.status === 200 && JSON.stringify(body) === JSON.stringify({ success: true, received: i + 1, total: 3 }), JSON.stringify(body));
+  }
+  check('마지막 청크 → 200 success(청크 저장 실패 없음)', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('에러 메시지에 "청크 저장 실패" 없음', !String(body.error ?? '').includes('청크 저장 실패'), String(body.error));
+  check('누락 안내("누락된 청크") 없음', !String(body.error ?? '').includes('누락된 청크'), String(body.error));
+  const stored = env.__r2.store.get(body.codes?.[0]);
+  check('R2 최종 키에 조립 바이트 무결성(3KB)', stored && stored.body.equals(concat(parts)), stored ? `${stored.size}B` : 'missing');
+  check('검열 1회 + 컨테이너 1회', env.__ai.calls.run === 1 && env.__conv.calls.convert === 1, `${env.__ai.calls.run}/${env.__conv.calls.convert}`);
+  check('컨테이너가 받은 바이트 = 조립 전체', env.__conv.calls.fileBytes[0]?.equals(concat(parts)));
+  check('임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+}
+{
+  // 목 R2 가 ArrayBuffer/Uint8Array put 을 지원하는지 + 길이 미지정 스트림을 거부하는지 (모의 계약 자체 검증)
+  const r2 = mockR2();
+  await r2.put('ab', new ArrayBuffer(4), {});
+  check('목 R2: ArrayBuffer put 저장됨', r2.store.get('ab')?.size === 4, String(r2.store.get('ab')?.size));
+  await r2.put('u8', new Uint8Array([1, 2, 3]), {});
+  check('목 R2: Uint8Array put 저장됨', r2.store.get('u8')?.body.equals(Buffer.from([1, 2, 3])));
+  await r2.put('known', new ReadableStream({ start(c) { c.enqueue(new Uint8Array([9])); c.close(); } }), {});
+  check('목 R2: 길이가 알려진(미등록) 스트림 put 저장됨', r2.store.get('known')?.size === 1);
+  const unknown = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([9])); c.close(); } });
+  unknownLengthStreams.add(unknown);
+  let threw = null;
+  try { await r2.put('unknown', unknown, {}); } catch (e) { threw = e; }
+  check('목 R2: 길이 미지정 스트림 put 은 실제 R2 와 같은 TypeError', threw instanceof TypeError && /known length/.test(threw.message), String(threw));
+}
+{
+  // 길이가 알려진 본문(Content-Length 명시 — 브라우저가 Blob 크기를 헤더로 보내는 경우)도 그대로 저장된다
+  const env = makeEnv();
+  const parts = makeParts(2);
+  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0], knownLength: true }), env);
+  const r = await handleChunkUpload(chunkRequest({
+    uploadId: UID, index: 1, total: 2, bytes: parts[1], knownLength: true,
+    fileName: 'v.mp4', fileType: 'video/mp4', fileSize: 2 * KB
+  }), env);
+  const body = await r.json();
+  check('Content-Length 명시 본문 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('Content-Length 명시 본문 → 조립 바이트 무결성', env.__r2.store.get(body.codes?.[0])?.body.equals(concat(parts)));
+}
+{
+  // Content-Length 없이 실제 본문이 50MB 초과 → 헤더 선검사를 건너뛰므로 버퍼링 후 실측 크기로 거부해야 한다
+  const env = makeEnv();
+  const tooBig = Buffer.alloc(50 * 1024 * 1024 + 1);
+  const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 1, bytes: tooBig, fileName: 'h.mp4', fileType: 'video/mp4', fileSize: tooBig.length }), env);
+  const body = await r.json();
+  check('청크 50MB 초과(Content-Length 없음, 실측) → 413 거부', r.status === 413 && body.success === false, JSON.stringify(body));
+  check('50MB 초과 안내 메시지', body.error === '청크 크기가 50MB를 초과하여 업로드할 수 없습니다.', body.error);
+  check('R2 미저장 + 검열/변환 미호출', env.__r2.store.size === 0 && env.__ai.calls.run === 0 && env.__conv.calls.convert === 0, String(env.__r2.store.size));
+}
+{
+  // 프런트엔드(script.min.js) 소스 검사 — 청크 fetch 가 본문 크기를 명시한다 (기존 C12/C22 와 같은 방식)
+  // 브라우저가 Content-Length 를 금지 헤더로 무시할 수 있어도 서버는 버퍼링으로 방어하므로, 여기서는
+  // "명시적으로 크기를 보내려고 하는가"만 확인한다. 헤더가 사라져도 업로드는 깨지지 않아야 한다(C24 첫 블록).
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../script.min.js', import.meta.url), 'utf8');
+  check('script.min.js: 청크 헤더에 X-Chunk-Size 명시', /headers\s*=\s*\{[\s\S]*?'X-Chunk-Size'\s*:\s*String\(\s*blob\.size\s*\)/.test(src));
+  check('script.min.js: 청크 헤더에 Content-Length 명시', /headers\s*=\s*\{[\s\S]*?'Content-Length'\s*:\s*String\(\s*blob\.size\s*\)/.test(src));
+  check('script.min.js: 청크 본문은 여전히 blob(slice) 그대로', /fetch\('\/upload\/chunk',\s*\{\s*method:\s*'POST',\s*headers,\s*body:\s*blob\s*\}\)/.test(src));
 }
 
 console.log('\n[C15] R2 일괄 delete 1000개 제한 — 2500청크(각 1바이트) 전송 → 1000/1000/500 배치 삭제');
