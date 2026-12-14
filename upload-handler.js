@@ -24,7 +24,7 @@ const GENERIC_TYPES = ['', 'application/octet-stream'];
 const MAX_FILE_BYTES = 10737418240; // 10GB (청크 업로드 상한과 동일)
 
 // 청크 업로드(/upload/chunk) 상수 — 청크는 각각 별도 요청으로 보내져 플랜별 요청 본문 한도를 우회한다
-const CHUNK_PREFIX = '_chunk';
+const CHUNK_PREFIX = '_chunk'; // 임시 청크·세션 메타 객체 접두어(검열 전 데이터 소스)
 const CHUNK_MAX_BYTES = 50 * 1024 * 1024; // 청크 1개 상한
 const CHUNK_UPLOAD_MAX_BYTES = 10737418240; // 조립 결과 상한 10GB
 const CHUNK_MAX_PARTS = 220000; // 10GB / 50MB = 204800 + 여유
@@ -294,11 +294,13 @@ export async function handleUpload(request, env) {
 // ==============================
 // 프로토콜: POST /upload/chunk  본문 = 청크 바이너리 스트림(request.body 그대로, multipart 아님)
 //   헤더: X-Upload-Id(영숫자/- 8~64자), X-Chunk-Index(0-based), X-Chunk-Total(양의 정수),
-//         마지막 청크에만 필수 — X-File-Name, X-File-Type(MIME), X-File-Size(전체 바이트),
-//         선택 — X-Custom-Name
+//         모든 청크 — X-File-Type(MIME), X-File-Name(확장자 폴백용), 선택 — X-Custom-Name
+//         마지막 청크에만 추가 필수 — X-File-Size(전체 바이트)
 //   응답: 중간 청크 {success, received, total} / 마지막 청크는 기존 /upload 응답과 동일 형태
 // 청크(≤50MB)는 버퍼링해 R2 임시 키 `_chunk/{uploadId}/{index}`에 저장하고(R2 put은 길이 미지정 스트림 거부),
-// 마지막 청크에서 순서대로 이어붙인 조립 스트림으로 검열 → 최종 저장한다(대용량 조립·최종 저장은 스트리밍 유지).
+// 동시에 R2 네이티브 multipart 의 파트로 올린다. 검열은 임시 객체의 조립 스트림으로 수행하고,
+// 통과하면 complete()만 호출해 서버측 조립한다 — 클라이언트→Worker 전송은 1회이고 재조립 put 이 없다.
+// 세션 메타(`_chunk/{uploadId}/meta`)에 최종 키·R2 uploadId 를 두고, 파트 etag 는 `_chunk/{uploadId}/part/{index}`에 파트별로 저장한다.
 
 /**
  * 청크 헤더를 검증해 파싱한다
@@ -331,13 +333,24 @@ function chunkKey(uploadId, index) {
   return `${CHUNK_PREFIX}/${uploadId}/${index}`;
 }
 
+// 세션 메타: 최종 키와 R2 multipart uploadId (첫 청크에서 생성, 이후 청크가 읽어 resume 한다)
+function chunkMetaKey(uploadId) {
+  return `${CHUNK_PREFIX}/${uploadId}/meta`;
+}
+
+// 파트별 메타: uploadPart 가 돌려준 {etag, partNumber} (파트당 1개 객체 — 메타 read-modify-write 경합 없음)
+function chunkPartMetaKey(uploadId, index) {
+  return `${CHUNK_PREFIX}/${uploadId}/part/${index}`;
+}
+
 /**
- * 임시 청크 파트 전체 삭제 (성공/실패 모두에서 호출)
+ * 임시 청크 파트 전체 삭제 (성공/실패 모두에서 호출) — 세션 메타와 파트별 etag 메타도 함께 지운다
  * R2 list 는 최종 일관성이 보장되지 않아 방금 put 한 파트가 누락될 수 있으므로 0..total-1 키를 직접 삭제한다
  */
 async function deleteChunks(env, uploadId, total) {
   const keys = [];
-  for (let i = 0; i < total; i++) keys.push(chunkKey(uploadId, i));
+  for (let i = 0; i < total; i++) keys.push(chunkKey(uploadId, i), chunkPartMetaKey(uploadId, i));
+  keys.push(chunkMetaKey(uploadId));
   // R2 일괄 delete 는 호출당 최대 1000개 키까지이므로 1000개씩 나눠 삭제한다
   for (let i = 0; i < keys.length; i += 1000) {
     const batch = keys.slice(i, i + 1000);
@@ -351,7 +364,20 @@ async function deleteChunks(env, uploadId, total) {
 }
 
 /**
- * 파트들을 순서대로 이어붙인 새 조립 스트림을 만든다 (호출마다 별도 스트림 — 검열/R2 저장 각각 하나씩)
+ * 업로드 실패 정리 — 진행 중이던 R2 multipart 업로드를 폐기하고(파트는 complete 전까지 객체가 아니므로 abort 로만 사라진다)
+ * 임시 청크·세션 메타·파트 메타를 모두 삭제한다. abort 는 이미 폐기된 업로드일 수 있어(7일 자동 abort, 병행 호출) 실패를 무시한다.
+ */
+async function cleanupFailedChunkUpload(env, uploadId, total, mpu) {
+  try {
+    await mpu.abort();
+  } catch (e) {
+    console.log(`[청크 업로드] multipart abort 실패(무시) uploadId=${uploadId}:`, e);
+  }
+  await deleteChunks(env, uploadId, total);
+}
+
+/**
+ * 파트들을 순서대로 이어붙인 새 조립 스트림을 만든다 (검열용 — 호출마다 별도 스트림)
  * 파트당 메모리는 R2 가 내보내는 chunk 단위에 한정된다.
  * @param {Object} env
  * @param {string} uploadId
@@ -419,8 +445,8 @@ export async function handleChunkUpload(request, env) {
     return chunkJson({ success: false, error: '청크 크기가 50MB를 초과하여 업로드할 수 없습니다.' }, 413);
   }
 
-  // 청크(≤50MB)만 버퍼링해 R2 에 저장 (조립은 스트리밍 유지)
-  // 브라우저가 Content-Length 없이 chunked 로 전송하면 R2 put(key, ReadableStream)이 TypeError 를 던진다.
+  // 청크(≤50MB)를 버퍼링한다 — R2 put/uploadPart 는 길이 미지정 스트림을 거부한다.
+  // 브라우저가 Content-Length 없이 chunked 로 전송하면 request.body 의 길이를 알 수 없다.
   let buf;
   try {
     buf = await request.arrayBuffer();
@@ -431,17 +457,74 @@ export async function handleChunkUpload(request, env) {
   if (buf.byteLength > CHUNK_MAX_BYTES) {
     return chunkJson({ success: false, error: '청크 크기가 50MB를 초과하여 업로드할 수 없습니다.' }, 413);
   }
+
+  // 1) 세션 확정 — 첫 청크(index 0)에서 최종 키를 정하고 R2 multipart 업로드를 만든다.
+  //    최종 키는 커스텀 이름(중복 검사) 또는 generateUniqueCode. 이후 청크는 세션 메타의 키·uploadId 로 resume 한다.
+  //    contentType 은 multipart 생성 시 확정되므로 X-File-Type 을 모든 청크가 보낸다(프론트가 보장).
+  const isLast = index === total - 1;
+  const fileType = (request.headers.get('X-File-Type') || '').toLowerCase();
+  // 세션 메타가 이미 있으면(첫 청크 재전송) 그 키·uploadId 를 그대로 재사용한다 — multipart 를 새로 만들지 않는다
+  const existingMeta = await env.IMAGES.get(chunkMetaKey(uploadId));
+  let meta;
+  if (existingMeta) {
+    meta = JSON.parse(await existingMeta.text());
+  } else if (index === 0) {
+    // 첫 청크에서 contentType 이 확정되므로 X-File-Type 은 필수다 (프론트가 모든 청크에 보낸다)
+    if (!fileType) {
+      return chunkJson({ success: false, error: "첫 청크에는 X-File-Type 헤더가 필요합니다." }, 400);
+    }
+    // 파일명은 선택 — 브라우저가 MIME 을 비워 보내면(.heic 등) 확장자로 contentType 을 판정하는 데 쓰인다
+    let firstFileName = request.headers.get('X-File-Name') || '';
+    try { firstFileName = decodeURIComponent(firstFileName); } catch (e) { /* 인코딩이 아닌 원문은 그대로 */ }
+    let customName = request.headers.get('X-Custom-Name') || '';
+    try { customName = decodeURIComponent(customName); } catch (e) { /* 인코딩이 아닌 원문은 그대로 */ }
+    if (customName) customName = customName.replace(/ /g, "_");
+    const { contentType } = classifyUploadFile({ name: firstFileName, type: fileType });
+    let finalKey;
+    let mpu0;
+    try {
+      if (customName) {
+        if (await env.IMAGES.get(customName)) {
+          return chunkJson({ success: false, error: '이미 사용 중인 이름입니다. 다른 이름을 선택해주세요.' }, 400);
+        }
+        finalKey = customName;
+        console.log(`[청크 업로드] 커스텀 이름으로 업로드 시작: ${customName}`);
+      } else {
+        finalKey = await generateUniqueCode(env);
+      }
+      const mpu = await env.IMAGES.createMultipartUpload(finalKey, { httpMetadata: { contentType } });
+      mpu0 = mpu;
+      meta = { r2UploadId: mpu.uploadId, key: finalKey, total };
+      await env.IMAGES.put(chunkMetaKey(uploadId), JSON.stringify(meta), { httpMetadata: { contentType: 'application/json' } });
+    } catch (e) {
+      console.log(`[청크 업로드] multipart 생성 실패 uploadId=${uploadId}:`, e);
+      if (mpu0) { try { await mpu0.abort(); } catch (e2) { /* 이미 폐기됨 */ } }
+      return chunkJson({ success: false, error: `청크 저장 실패: ${e.message}` }, 500);
+    }
+  } else {
+    return chunkJson({ success: false, error: '업로드 세션을 찾을 수 없습니다. 업로드를 처음부터 다시 시작해주세요.' }, 400);
+  }
+  const mpu = env.IMAGES.resumeMultipartUpload(meta.key, meta.r2UploadId);
+
+  // 2) 청크 저장 — 검열용 임시 객체(조립 스트림의 데이터 소스) + R2 multipart 파트(서버측 조립용)
   try {
     await env.IMAGES.put(chunkKey(uploadId, index), buf, {
       httpMetadata: { contentType: 'application/octet-stream' }
     });
+    const part = await mpu.uploadPart(index + 1, buf);
+    await env.IMAGES.put(chunkPartMetaKey(uploadId, index), JSON.stringify({ etag: part.etag, partNumber: part.partNumber }), {
+      httpMetadata: { contentType: 'application/json' }
+    });
   } catch (e) {
+    // 파트 업로드에 실패한 세션은 더 이상 complete 할 수 없다(multipart 가 이미 폐기됐을 수도 있다) —
+    // 임시 객체·세션 메타까지 지워 재시도 시 "처음부터 다시 시작"으로 명확하게 복구되게 한다
     console.log(`[청크 업로드] R2 저장 실패 uploadId=${uploadId} index=${index}:`, e);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({ success: false, error: `청크 저장 실패: ${e.message}` }, 500);
   }
 
   // 마지막 청크가 아니면 여기서 응답하고 끝
-  if (index < total - 1) {
+  if (!isLast) {
     return chunkJson({ success: true, received: index + 1, total }, 200);
   }
 
@@ -450,31 +533,32 @@ export async function handleChunkUpload(request, env) {
   // 프론트엔드가 비ASCII 파일명을 encodeURIComponent로 전송하므로 디코딩 (헤더는 ISO-8859-1만 허용)
   let fileName = request.headers.get('X-File-Name') || '';
   try { fileName = decodeURIComponent(fileName); } catch (e) { /* 인코딩이 아닌 원문은 그대로 사용 */ }
-  const fileType = (request.headers.get('X-File-Type') || '').toLowerCase();
   const fileSizeStr = request.headers.get('X-File-Size') || '';
   if (!fileName || !fileType || !/^\d+$/.test(fileSizeStr)) {
-    await deleteChunks(env, uploadId, total);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({ success: false, error: '마지막 청크에는 X-File-Name / X-File-Type / X-File-Size 헤더가 필요합니다.' }, 400);
   }
   const fileSize = Number(fileSizeStr);
   if (fileSize > CHUNK_UPLOAD_MAX_BYTES) {
-    await deleteChunks(env, uploadId, total);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({ success: false, error: '파일 크기가 10GB를 초과하여 업로드할 수 없습니다.' }, 400);
   }
 
-  // b) 전 파트 존재 확인
+  // b) 전 파트 존재 확인 — 파트별 etag 메타가 있어야 complete 가능하다
+  const uploadedParts = [];
   for (let i = 0; i < total; i++) {
-    const part = await env.IMAGES.head(chunkKey(uploadId, i));
-    if (!part) {
-      await deleteChunks(env, uploadId, total);
+    const partMeta = await env.IMAGES.get(chunkPartMetaKey(uploadId, i));
+    if (!partMeta) {
+      await cleanupFailedChunkUpload(env, uploadId, total, mpu);
       return chunkJson({ success: false, error: `업로드가 완전하지 않습니다. 누락된 청크: ${i}번` }, 400);
     }
+    uploadedParts.push(JSON.parse(await partMeta.text()));
   }
 
-  // d) 분류: 오디오/기타 → 400 + 임시 정리
-  const { kind, contentType } = classifyUploadFile({ name: fileName, type: fileType });
+  // c) 분류: 오디오/기타 → 400 + 임시 정리
+  const { kind } = classifyUploadFile({ name: fileName, type: fileType });
   if (kind === 'audio' || kind === 'unsupported') {
-    await deleteChunks(env, uploadId, total);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({
       success: false,
       error: kind === 'audio'
@@ -483,19 +567,7 @@ export async function handleChunkUpload(request, env) {
     }, 400);
   }
 
-  // 커스텀 이름 디코딩 및 중복 검사 (기존 /upload 로직과 동일)
-  let customName = request.headers.get('X-Custom-Name') || '';
-  try { customName = decodeURIComponent(customName); } catch (e) { /* 인코딩이 아닌 원문은 그대로 */ }
-  if (customName) {
-    customName = customName.replace(/ /g, "_");
-    if (await env.IMAGES.get(customName)) {
-      await deleteChunks(env, uploadId, total);
-      return chunkJson({ success: false, error: '이미 사용 중인 이름입니다. 다른 이름을 선택해주세요.' }, 400);
-    }
-  }
-
-  // e) 검열: 조립 스트림을 File 형태로 감싸 기존 검열 경로 재사용 (censorship.js 무변경)
-  //    검열용 File 과 최종 저장용 put 은 서로 다른 조립 스트림을 쓴다 (stream 은 한 번만 소비 가능)
+  // d) 검열: 조립 스트림을 File 형태로 감싸 기존 검열 경로 재사용 (censorship.js 무변경)
   console.log(`[청크 업로드] 조립 완료 → 검열 시작: ${fileName}, ${kind}, ${(fileSize / 1024 / 1024).toFixed(2)}MB (${total}청크)`);
   const file = createAssembledFile(env, uploadId, total, { name: fileName, type: fileType, size: fileSize });
   let r;
@@ -505,7 +577,7 @@ export async function handleChunkUpload(request, env) {
       : await handleVideoCensorship(file, env);
   } catch (e) {
     console.log(`[청크 업로드] 검열 중 오류:`, e);
-    await deleteChunks(env, uploadId, total);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({ success: false, error: `파일 검열 중 오류: ${e.message}` }, 500);
   }
   if (!r.ok) {
@@ -518,34 +590,25 @@ export async function handleChunkUpload(request, env) {
       console.log('에러 메시지 파싱 실패:', e);
     }
     console.log(`[청크 업로드] 검열 실패 - 임시 청크 정리: ${errorMessage}`);
-    await deleteChunks(env, uploadId, total);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({ success: false, error: `파일 검열 실패: ${errorMessage}` }, 400);
   }
 
-  // f) 검열 통과 → 최종 키(generateUniqueCode 또는 커스텀 이름)로 새 조립 스트림 저장
-  let finalKey;
+  // e) 검열 통과 → complete(): 이미 올라간 파트들을 R2 서버측에서 조립한다(데이터 재전송 없음)
   try {
-    if (customName) {
-      finalKey = customName;
-      console.log(`[청크 업로드] 커스텀 이름으로 저장 시작: ${customName}`);
-    } else {
-      finalKey = await generateUniqueCode(env);
-    }
-    await env.IMAGES.put(finalKey, createAssembledStream(env, uploadId, total), {
-      httpMetadata: { contentType },
-      size: fileSize
-    });
+    await mpu.complete(uploadedParts);
   } catch (e) {
-    console.log(`[청크 업로드] 최종 저장 실패:`, e);
-    await deleteChunks(env, uploadId, total);
+    console.log(`[청크 업로드] multipart complete 실패:`, e);
+    await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({ success: false, error: `파일 업로드 실패: ${e.message}` }, 500);
   }
 
-  // g) 임시 파트 전체 삭제
+  // f) 임시 파트 전체 삭제
   await deleteChunks(env, uploadId, total);
 
-  // h) 응답: 기존 /upload 응답 형태 그대로 (단일 파일)
+  // g) 응답: 기존 /upload 응답 형태 그대로 (단일 파일)
   const host = request.headers.get('host') || 'example.com';
+  const finalKey = meta.key;
   const finalUrl = `https://${host}/${finalKey}`;
   console.log(`[청크 업로드] 완료 (${total}청크) =>`, finalUrl);
 

@@ -62,7 +62,7 @@ async function handleRequest(request, env, ctx) {
       return await handlePostUpload(request, env, ctx, url, true);
     }
 
-    // 2-1) [POST] /upload/chunk => 대용량 청크 업로드 (50MB 단위 분할, 마지막 청크에서 조립)
+    // 2-1) [POST] /upload/chunk => 대용량 청크 업로드 (50MB 단위 분할, R2 multipart — 마지막 청크에서 검열 후 complete)
     else if (request.method === 'POST' && path === '/upload/chunk') {
       // 청크 라우트도 레이트 리밋 적용 — 청크는 세션(uploadId) 단위로 제한한다 (요청 수 기반 단일 리밋은 10GB=205청크를 막으므로 사용하지 않음)
       const clientIP = request.headers.get('CF-Connecting-IP') || 

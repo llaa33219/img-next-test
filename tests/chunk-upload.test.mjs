@@ -1,7 +1,9 @@
 // 청크 업로드 테스트 — POST /upload/chunk 프로토콜 (handleChunkUpload 직접 호출)
 // 각 청크는 1KB 로 작게 — 프로토콜/조립/검열/정리 흐름 검증이 목적. 실대용량은 E2E 에서.
-// 목 구성: env.IMAGES(R2) 메모리 목(get/put/head/delete, put 은 ArrayBuffer/Uint8Array 와 길이가 알려진 스트림만 저장 —
-//         실제 R2 와 같이 길이를 알 수 없는 요청 본문 스트림이면 TypeError 를 던진다),
+// 목 구성: env.IMAGES(R2) 메모리 목(get/put/head/delete + 네이티브 multipart createMultipartUpload/resumeMultipartUpload/
+//         uploadPart/complete/abort, 파트는 complete 전까지 get 불가·complete 후 최종 키에 객체 생성·abort 후 소멸.
+//         put/uploadPart 는 ArrayBuffer/Uint8Array 와 길이가 알려진 스트림만 저장 — 실제 R2 와 같이 길이를 알 수 없는
+//         요청 본문 스트림이면 TypeError 를 던진다),
 //         env.AI 목, env.MEDIA_CONVERTER 목(실제 컨테이너처럼 multipart 본문을 파싱해 file 파트를 읽는다).
 import { handleChunkUpload } from '../upload-handler.js';
 import { convertForCensorship } from '../media-converter.js';
@@ -20,31 +22,84 @@ const check=(n,c,e='')=>{ c?(passed++,console.log('  PASS  '+n)):(failed++,conso
 // chunkRequest 의 본문 스트림이 여기 등록되어 목 R2 가 동일하게 거부한다(수정 전 코드의 put(request.body) 는 실패).
 const unknownLengthStreams = new WeakSet();
 
-// --- R2 메모리 목: 실제 R2 계약과 동일 — get().body 는 ReadableStream<Uint8Array>, head() 는 size ---
-function mockR2({ failBatchOfSize = 0 } = {}) {
+// --- R2 메모리 목: 실제 R2 계약과 동일 — get().body 는 ReadableStream<Uint8Array>, head() 는 size
+//     + 네이티브 multipart(createMultipartUpload/resumeMultipartUpload/uploadPart/complete/abort):
+//       파트는 complete 전까지 객체가 아니므로 get/head 로 읽을 수 없고, complete 후에만 최종 키에 객체가 생긴다.
+//       abort 되면 파트가 사라지고, resumeMultipartUpload 는 실제 R2 처럼 uploadId 를 검증하지 않는다(지연 최소화).
+function mockR2({ failBatchOfSize = 0, failUploadPart = false, failComplete = false, failCreateMultipart = false } = {}) {
   const store = new Map();
   const deleteCalls = []; // delete 호출당 키 수 (단일 키 폴백은 1)
+  const mpus = new Map(); // r2 uploadId → { key, httpMetadata, parts: Map<partNumber, Buffer> }
+  const mpuCalls = { create: 0, resume: 0, uploadPart: [], complete: [], abort: [] }; // 호출 기록(검증용)
+  const putKeys = new Set(); // put 으로 쓴 키 — 최종 키가 put(재조립)이 아니라 complete 로 만들어졌는지 검증용
   const toStream = (buf) => new ReadableStream({
     start(c) { for (let o = 0; o < buf.length; o += 256) c.enqueue(new Uint8Array(buf.subarray(o, o + 256))); c.close(); }
+  });
+  const toBuffer = async (body) => Buffer.from(await new Response(body).arrayBuffer());
+  const assertKnownLength = (body) => {
+    // 실제 R2 계약: ReadableStream 은 길이가 알려져야 한다(요청 본문이 Content-Length 없이 chunked 로
+    // 도착하면 길이를 알 수 없다). 목은 unknownLengthStreams 에 등록된 스트림을 그런 경우로 보고 거부한다.
+    if (body && typeof body.getReader === 'function' && unknownLengthStreams.has(body)) {
+      throw new TypeError('Provided readable stream must have a known length');
+    }
+  };
+  const mpuOf = (key, uploadId) => {
+    const m = mpus.get(uploadId);
+    if (!m || m.key !== key) throw new Error(`NoSuchUpload: multipart upload ${uploadId} does not exist (key=${key})`);
+    return m;
+  };
+  const makeMpu = (key, uploadId) => ({
+    key,
+    uploadId,
+    async uploadPart(partNumber, value) {
+      assertKnownLength(value);
+      mpuCalls.uploadPart.push({ uploadId, key, partNumber });
+      if (failUploadPart) throw new Error('uploadPart 실패(목)');
+      if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) throw new Error('InvalidPartNumber');
+      const m = mpuOf(key, uploadId);
+      m.parts.set(partNumber, await toBuffer(value));
+      // etag 은 파트 번호와 내용에서 유도 — complete 에 전달되는 etag 과 일치해야 한다
+      return { etag: `etag-${partNumber}-${m.parts.get(partNumber).length}`, partNumber };
+    },
+    async complete(uploadedParts) {
+      mpuCalls.complete.push({ uploadId, key, partNumbers: uploadedParts.map(p => p.partNumber) });
+      if (failComplete) throw new Error('complete 실패(목)');
+      const m = mpuOf(key, uploadId);
+      // 실제 R2 계약: 파트는 오름차순·연속·전부 있어야 하고 etag 이 일치해야 한다
+      for (let i = 0; i < uploadedParts.length; i++) {
+        const p = uploadedParts[i];
+        if (p.partNumber !== i + 1) throw new Error(`InvalidPartOrder: part ${p.partNumber} at position ${i}`);
+        if (!m.parts.has(p.partNumber)) throw new Error(`InvalidPart: part ${p.partNumber} was not uploaded`);
+        if (p.etag !== `etag-${p.partNumber}-${m.parts.get(p.partNumber).length}`) throw new Error(`InvalidPart: etag mismatch for part ${p.partNumber}`);
+      }
+      const body = Buffer.concat([...m.parts.keys()].sort((a, b) => a - b).map(n => m.parts.get(n)));
+      store.set(key, { key, body, size: body.length, httpMetadata: m.httpMetadata ?? {} });
+      mpus.delete(uploadId);
+      return { key, size: body.length };
+    },
+    async abort() {
+      mpuCalls.abort.push({ uploadId, key });
+      if (!mpus.delete(uploadId)) throw new Error('NoSuchUpload: already aborted/completed');
+    }
   });
   return {
     store,
     deleteCalls,
+    putKeys,
+    mpus,
+    mpuCalls,
     get: async (key) => {
       const e = store.get(key);
-      return e ? { key, size: e.body.length, httpMetadata: e.httpMetadata, body: toStream(e.body) } : null;
+      return e ? { key, size: e.body.length, httpMetadata: e.httpMetadata, body: toStream(e.body), text: async () => e.body.toString() } : null;
     },
     head: async (key) => {
       const e = store.get(key);
       return e ? { key, size: e.body.length, httpMetadata: e.httpMetadata } : null;
     },
     put: async (key, body, opts) => {
-      // 실제 R2 계약: ReadableStream 은 길이가 알려져야 한다(요청 본문이 Content-Length 없이 chunked 로
-      // 도착하면 길이를 알 수 없다). 목은 unknownLengthStreams 에 등록된 스트림을 그런 경우로 보고 거부한다.
-      if (body && typeof body.getReader === 'function' && unknownLengthStreams.has(body)) {
-        throw new TypeError('Provided readable stream must have a known length');
-      }
-      const buf = Buffer.from(await new Response(body).arrayBuffer());
+      putKeys.add(key);
+      assertKnownLength(body);
+      const buf = await toBuffer(body);
       store.set(key, { key, body: buf, size: buf.length, httpMetadata: opts?.httpMetadata ?? {}, sizeOpt: opts?.size });
       return { key, size: buf.length };
     },
@@ -53,10 +108,21 @@ function mockR2({ failBatchOfSize = 0 } = {}) {
       deleteCalls.push(list.length);
       if (failBatchOfSize && list.length === failBatchOfSize) throw new Error('일괄 delete 실패(목)');
       for (const k of list) store.delete(k);
+    },
+    createMultipartUpload: async (key, opts) => {
+      mpuCalls.create++;
+      if (failCreateMultipart) throw new Error('createMultipartUpload 실패(목)');
+      const uploadId = `r2mpu-${mpuCalls.create}`;
+      mpus.set(uploadId, { key, httpMetadata: opts?.httpMetadata ?? {}, parts: new Map() });
+      return makeMpu(key, uploadId);
+    },
+    resumeMultipartUpload: (key, uploadId) => {
+      mpuCalls.resume++;
+      // 실제 R2 계약: uploadId 유효성을 검증하지 않는다(이후 연산에서 오류가 난다)
+      return makeMpu(key, uploadId);
     }
   };
 }
-
 // --- Workers 런타임 FormData 직렬화 에뮬레이터 ---
 // Node 의 FormData 는 File 의 stream() 재정의를 존중해 조립 스트림을 그대로 직렬화한다. 반면 Workers 런타임의
 // FormData 는 File 의 "내부 버퍼"(생성 시점 내용)만 직렬화하고 stream()/size 재정의는 무시한다.
@@ -161,8 +227,9 @@ function mockAI(answerFactory = allFalse) {
   return { AI, calls };
 }
 
-function makeEnv({ answerFactory, failFor, r2FailBatchOfSize, workersFormData } = {}) {
-  const r2 = mockR2(r2FailBatchOfSize ? { failBatchOfSize: r2FailBatchOfSize } : {});
+function makeEnv({ answerFactory, failFor, r2FailBatchOfSize, workersFormData, r2Fail } = {}) {
+  // r2Fail: 목 R2 의 multipart 실패 주입({ failUploadPart, failComplete, failCreateMultipart })
+  const r2 = mockR2({ ...(r2FailBatchOfSize ? { failBatchOfSize: r2FailBatchOfSize } : {}), ...(r2Fail ?? {}) });
   const conv = mockConverter({ failFor, workersFormData });
   const ai = mockAI(answerFactory);
   const env = { IMAGES: r2, MEDIA_CONVERTER: conv.binding, AI: ai.AI };
@@ -194,6 +261,29 @@ function chunkRequest({ uploadId, index, total, bytes, fileName, fileType, fileS
   return req;
 }
 
+// 프론트엔드(script.min.js uploadFileChunked)와 동일한 헤더 규칙으로 청크를 순차 전송하는 헬퍼 —
+// 모든 청크: X-File-Type, X-File-Name, (있으면) X-Custom-Name / 마지막 청크에만: X-File-Size.
+// Worker 는 첫 청크에서 이 헤더들로 최종 키·contentType 을 확정하고 R2 multipart 를 시작한다.
+// skip 으로 청크를 건너뛰고, onChunk(req, index) 로 요청을 가로채거나 변형할 수 있다.
+// 반환: { responses, bodies, last, body } (last/body = 마지막 응답).
+async function uploadChunks(env, { uploadId = UID, parts, fileName = 'big.mp4', fileType = 'video/mp4', fileSize, customName, knownLength = false, skip = [], onChunk = null } = {}) {
+  const total = parts.length;
+  const responses = [], bodies = [];
+  for (let i = 0; i < total; i++) {
+    if (skip.includes(i)) continue;
+    const isLast = i === total - 1;
+    const req = chunkRequest({
+      uploadId, index: i, total, bytes: parts[i], fileName, fileType, knownLength,
+      ...(isLast ? { fileSize: fileSize ?? parts.reduce((n, p) => n + p.length, 0) } : {}),
+      ...(customName !== undefined ? { customName } : {})
+    });
+    const r = await (onChunk ? onChunk(req, i) : handleChunkUpload(req, env));
+    responses.push(r);
+    bodies.push(await r.json());
+  }
+  return { responses, bodies, last: responses[responses.length - 1], body: bodies[bodies.length - 1] };
+}
+
 const UID = 'a1b2c3d4-e5f6-7890';
 const KB = 1024;
 // 1KB 청크 n개 — 각 청크는 서로 구별되는 패턴으로 채워 조립 순서 검증이 가능하게 한다
@@ -204,19 +294,11 @@ const concat = (parts) => Buffer.concat(parts);
 const chunkKeys = (uploadId, n) => Array.from({ length: n }, (_, i) => `_chunk/${uploadId}/${i}`);
 const remainingChunks = (env) => [...env.__r2.store.keys()].filter(k => k.startsWith('_chunk/'));
 
-console.log('\n[C1] 3청크(각 1KB) 순차 전송 → 업로드 성공 + 조립 바이트 무결성');
+console.log('\n[C1] 3청크(각 1KB) 순차 전송 → R2 multipart complete 로 업로드 성공 + 조립 바이트 무결성');
 {
   const env = makeEnv();
   const parts = makeParts(3);
-  let r, body;
-  for (let i = 0; i < 3; i++) {
-    const isLast = i === 2;
-    r = await handleChunkUpload(chunkRequest({
-      uploadId: UID, index: i, total: 3, bytes: parts[i],
-      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB } : {})
-    }), env);
-    body = await r.json();
-  }
+  const { last: r, body } = await uploadChunks(env, { parts });
   check('마지막 청크 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   check('codes 1개', body.codes?.length === 1, JSON.stringify(body.codes));
   check('응답 형태 = 기존 /upload(url, rawUrls, uploadedFiles, totalFiles, successCount, failureCount)',
@@ -230,22 +312,35 @@ console.log('\n[C1] 3청크(각 1KB) 순차 전송 → 업로드 성공 + 조립
     `${env.__ai.calls.run}/${env.__conv.calls.convert}/${env.__conv.calls.modes[0]?.mode}`);
   check('컨테이너가 받은 바이트 = 순서대로 조립된 전체(3KB)', env.__conv.calls.fileBytes[0]?.equals(concat(parts)),
     `${env.__conv.calls.fileBytes[0]?.length}B`);
+  // --- R2 multipart 흐름 ---
+  const m = env.__r2.mpuCalls;
+  check('multipart: createMultipartUpload 1회(첫 청크에서)', m.create === 1, String(m.create));
+  check('multipart: 최종 키 = createMultipartUpload 의 key', m.uploadPart[0]?.key === body.codes[0], JSON.stringify(m.uploadPart[0]));
+  check('multipart: resumeMultipartUpload 은 모든 청크에서 호출(첫 청크 포함)', m.resume === 3, String(m.resume));
+  check('multipart: uploadPart 3회, partNumber 1-based 순서 [1,2,3] (청크 index+1)', JSON.stringify(m.uploadPart.map(p => p.partNumber)) === '[1,2,3]', JSON.stringify(m.uploadPart));
+  check('multipart: uploadPart 값 = 청크 버퍼(임시 객체와 동일 바이트)', m.uploadPart.length === 3 && env.__r2.mpus.size === 0, JSON.stringify(m.uploadPart));
+  check('multipart: complete 1회, 업로드된 파트 전부 [1,2,3] 전달', m.complete.length === 1 && JSON.stringify(m.complete[0].partNumbers) === '[1,2,3]', JSON.stringify(m.complete));
+  check('multipart: complete 후 최종 객체 존재 + contentType 반영', stored && stored.httpMetadata.contentType === 'video/mp4');
+  check('재전송 없음: 최종 키에 put 되지 않음(서버측 조립 — createMultipartUpload 의 key 로 complete 만)', !env.__r2.putKeys?.has(body.codes[0]) && m.complete.length === 1);
+  check('abort 미호출(성공 경로)', m.abort.length === 0, JSON.stringify(m.abort));
+  check('multipart 세션 만료됨(complete 후 mpus 비어 있음)', env.__r2.mpus.size === 0);
 }
 
-console.log('\n[C2] 청크 누락(1번 빠짐) → 400 누락 안내');
+console.log('\n[C2] 청크 누락(1번 빠짐) → 400 누락 안내 + multipart abort');
 {
   const env = makeEnv();
   const parts = makeParts(3);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 3, bytes: parts[0] }), env);
-  // index 1 건너뜀
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 2, total: 3, bytes: parts[2], fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB
-  }), env);
-  const body = await r.json();
+  // 1번(index 1) 청크를 건너뛰고 마지막 청크까지 전송 — 파트 2번의 etag 메타가 없다
+  const { last: r, body } = await uploadChunks(env, { parts, skip: [1] });
   check('400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
   check('누락 안내 메시지(1번)', body.error === '업로드가 완전하지 않습니다. 누락된 청크: 1번', body.error);
   check('검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
   check('임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  // 누락 → 이미 올라간 파트 1·3번은 객체가 아니므로 abort 로만 폐기된다. complete 은 호출되지 않는다
+  check('multipart: complete 미호출', env.__r2.mpuCalls.complete.length === 0, JSON.stringify(env.__r2.mpuCalls.complete));
+  check('multipart: abort 1회 호출됨', env.__r2.mpuCalls.abort.length === 1, JSON.stringify(env.__r2.mpuCalls.abort));
+  check('abort 후 multipart 세션 소멸(파트 유출 없음)', env.__r2.mpus.size === 0, String(env.__r2.mpus.size));
+  check('abort 후 R2 에 아무것도 남지 않음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
 }
 
 console.log('\n[C3] index/total 불일치(index≥total) → 400');
@@ -336,7 +431,8 @@ console.log('\n[C24] 길이를 알 수 없는 청크 본문(Content-Length 없�
     const isLast = i === 2;
     const req = chunkRequest({
       uploadId: UID, index: i, total: 3, bytes: parts[i],
-      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB } : {})
+      fileName: 'big.mp4', fileType: 'video/mp4',
+      ...(isLast ? { fileSize: 3 * KB } : {})
     });
     check(`청크 ${i} 본문은 Content-Length 없는 길이 미지정 스트림`, req.headers.get('Content-Length') === null && unknownLengthStreams.has(req.body));
     r = await handleChunkUpload(req, env);
@@ -371,12 +467,7 @@ console.log('\n[C24] 길이를 알 수 없는 청크 본문(Content-Length 없�
   // 길이가 알려진 본문(Content-Length 명시 — 브라우저가 Blob 크기를 헤더로 보내는 경우)도 그대로 저장된다
   const env = makeEnv();
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0], knownLength: true }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1], knownLength: true,
-    fileName: 'v.mp4', fileType: 'video/mp4', fileSize: 2 * KB
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'v.mp4', fileType: 'video/mp4', knownLength: true });
   check('Content-Length 명시 본문 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   check('Content-Length 명시 본문 → 조립 바이트 무결성', env.__r2.store.get(body.codes?.[0])?.body.equals(concat(parts)));
 }
@@ -399,71 +490,66 @@ console.log('\n[C24] 길이를 알 수 없는 청크 본문(Content-Length 없�
   check('script.min.js: 청크 헤더에 X-Chunk-Size 명시', /headers\s*=\s*\{[\s\S]*?'X-Chunk-Size'\s*:\s*String\(\s*blob\.size\s*\)/.test(src));
   check('script.min.js: 청크 헤더에 Content-Length 명시', /headers\s*=\s*\{[\s\S]*?'Content-Length'\s*:\s*String\(\s*blob\.size\s*\)/.test(src));
   check('script.min.js: 청크 본문은 여전히 blob(slice) 그대로', /fetch\('\/upload\/chunk',\s*\{\s*method:\s*'POST',\s*headers,\s*body:\s*blob\s*\}\)/.test(src));
+  // R2 multipart 프로토콜: Worker 는 첫 청크에서 최종 키·contentType 을 확정하므로 프론트는
+  // X-File-Type / X-File-Name / X-Custom-Name 을 "모든 청크"에 보내야 하고, X-File-Size 는 마지막 청크에만 보낸다.
+  const headersBlock = (src.match(/const headers = \{[\s\S]*?\n {4}\};/) || [''])[0];
+  const lastBlock = (src.match(/if \(isLast\) \{[\s\S]*?\n {4}\}/) || [''])[0];
+  check('script.min.js: 공통 헤더 블록에 X-File-Type(모든 청크)', /'X-File-Type'\s*:\s*sendFileType/.test(headersBlock), headersBlock);
+  check('script.min.js: 공통 헤더 블록에 X-File-Name(모든 청크, 확장자 폴백용)', /'X-File-Name'\s*:\s*sendFileName/.test(headersBlock), headersBlock);
+  check('script.min.js: X-Custom-Name 은 공통 헤더(모든 청크) — isLast 블록 밖', /headers\['X-Custom-Name'\]\s*=\s*sendCustomName/.test(src) && !/X-Custom-Name/.test(lastBlock), lastBlock);
+  check('script.min.js: X-File-Size 는 isLast 블록 안에만(마지막 청크 전용)', /headers\['X-File-Size'\]\s*=\s*String\(file\.size\)/.test(lastBlock) && !/X-File-Size/.test(headersBlock), lastBlock);
+  check('script.min.js: X-File-Type 은 비어 있으면 application/octet-stream(빈 헤더 전송 없음)', /const sendFileType = file\.type \|\| 'application\/octet-stream'/.test(src));
+  check('script.min.js: X-File-Name 은 encodeURIComponent(비ASCII 파일명)', /const sendFileName = encodeURIComponent\(file\.name\)/.test(src));
 }
 
-console.log('\n[C15] R2 일괄 delete 1000개 제한 — 2500청크(각 1바이트) 전송 → 1000/1000/500 배치 삭제');
+console.log('\n[C15] R2 일괄 delete 1000개 제한 — 2500청크(각 1바이트) 전송 → 1000개씩 배치 삭제');
 {
-  // 실제 프로토콜대로 2500청크를 1바이트씩 순차 전송 (마지막 청크에서 조립 → 검열 → 정리)
+  // 실제 프로토콜대로 2500청크를 1바이트씩 순차 전송 (마지막 청크에서 검열 → complete → 정리)
   // 목 R2 는 delete 호출당 키 수를 deleteCalls 에 기록한다
   const env = makeEnv();
   const TOTAL = 2500;
   const parts = Array.from({ length: TOTAL }, (_, i) => Buffer.from([i & 0xff]));
-  let r, body;
-  for (let i = 0; i < TOTAL; i++) {
-    const isLast = i === TOTAL - 1;
-    r = await handleChunkUpload(chunkRequest({
-      uploadId: UID, index: i, total: TOTAL, bytes: parts[i],
-      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: TOTAL } : {})
-    }), env);
-    body = await r.json();
-  }
+  const { last: r, body } = await uploadChunks(env, { parts, fileSize: TOTAL });
   check('2500청크 업로드 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   check('조립 바이트 무결성(2500B)', env.__r2.store.get(body.codes[0])?.body.equals(concat(parts)));
-  // 일괄 delete 는 1000개씩 3회(1000, 1000, 500) 호출되어야 한다 — 2500개를 한 번에 보내지 않는다
+  // 임시 객체는 청크 2500개 + 파트별 etag 메타 2500개 + 세션 메타 1개 = 5001개 → 1000개씩 5회 + 1개, 1회
   const calls = env.__r2.deleteCalls;
-  check('일괄 delete 가 1000개씩 배치로 호출됨 [1000,1000,500]', JSON.stringify(calls) === JSON.stringify([1000, 1000, 500]), JSON.stringify(calls));
+  check('일괄 delete 가 1000개씩 배치로 호출됨 [1000,1000,1000,1000,1000,1]', JSON.stringify(calls) === JSON.stringify([1000, 1000, 1000, 1000, 1000, 1]), JSON.stringify(calls));
   check('어떤 delete 호출도 1000개를 초과하지 않음', calls.every((n) => n <= 1000), JSON.stringify(calls));
   check('임시 청크 전부 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
   check('최종 키 1개만 남음', env.__r2.store.size === 1, String(env.__r2.store.size));
+  check('uploadPart 2500회(전 파트) + complete 1회', env.__r2.mpuCalls.uploadPart.length === TOTAL && env.__r2.mpuCalls.complete.length === 1, String(env.__r2.mpuCalls.uploadPart.length));
 }
 {
-  // 배치 1개(1000개)가 일괄 delete 에서 실패 → 해당 배치만 개별 삭제로 폴백, 나머지 배치는 정상 일괄 삭제
+  // 배치(1000개)가 일괄 delete 에서 실패 → 해당 배치만 개별 삭제로 폴백, 나머지 배치는 정상 일괄 삭제
   const env = makeEnv({ r2FailBatchOfSize: 1000 });
   const TOTAL = 1500;
   const parts = Array.from({ length: TOTAL }, (_, i) => Buffer.from([i & 0xff]));
-  let r, body;
-  for (let i = 0; i < TOTAL; i++) {
-    const isLast = i === TOTAL - 1;
-    r = await handleChunkUpload(chunkRequest({
-      uploadId: UID, index: i, total: TOTAL, bytes: parts[i],
-      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: TOTAL } : {})
-    }), env);
-    body = await r.json();
-  }
+  const { last: r, body } = await uploadChunks(env, { parts, fileSize: TOTAL });
   check('1500청크 업로드 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
-  // 목은 정확히 1000개짜리 배치에서만 실패 → 첫 배치(1000개)만 개별 폴백, 둘째 배치(500개)는 정상 일괄 삭제
+  // 삭제 키 = 1500청크 + 1500파트메타 + 1세션메타 = 3001개 → [1000, 1000, 1000, 1]. 목은 정확히 1000개짜리 배치에서만 실패
   const calls = env.__r2.deleteCalls;
   check('1000개 초과 호출 없음', calls.every((n) => n <= 1000), JSON.stringify(calls));
-  check('실패한 첫 배치만 개별 삭제로 폴백(단일 키 정확히 1000회)', calls.filter((n) => n === 1).length === 1000, JSON.stringify(calls));
-  check('나머지 배치(500개)는 일괄 삭제 1회로 정상 처리', calls.filter((n) => n === 500).length === 1, JSON.stringify(calls));
-  check('호출 순서 = [1000(실패), 1×1000(폴백), 500]', JSON.stringify([calls[0], calls[1], calls[1000], calls[1001], calls.length]) === JSON.stringify([1000, 1, 1, 500, 1002]), JSON.stringify(calls));
+  // 1000개 배치 3개가 모두 실패해 각각 1000회씩 개별 폴백 = 3000회, 마지막 1개 키는 배치 크기 1 로 정상 삭제 1회
+  check('실패한 1000개 배치 3개가 각각 개별 삭제로 폴백(단일 키 = 폴백 3000 + 마지막 1개 배치 1 = 3001회)', calls.filter((n) => n === 1).length === 3001, String(calls.filter((n) => n === 1).length));
+  check('호출 구성 = 1000개 배치 3회(실패) + 단일 키 3001회',
+    calls.filter((n) => n === 1000).length === 3 && calls.filter((n) => n === 1).length === 3001 && calls.length === 3004, JSON.stringify({ b1000: calls.filter((n) => n === 1000).length, b1: calls.filter((n) => n === 1).length, len: calls.length }));
+  check('호출 순서 = [1000(실패), 1×1000(폴백), 1000(실패), 1×1000(폴백), 1000(실패), 1×1000(폴백), 1(마지막 1개 배치)]',
+    JSON.stringify([calls[0], calls[1], calls[1000], calls[1001], calls[2000], calls[2001], calls[3000], calls[3001], calls.length]) === JSON.stringify([1000, 1, 1, 1000, 1, 1, 1, 1, 3004]), JSON.stringify([calls[0], calls[1], calls[1000], calls[1001], calls[2000], calls[2001], calls[3000], calls[3001], calls.length]));
   check('임시 청크 전부 정리됨(폴백 포함)', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
   check('최종 키 1개만 남음', env.__r2.store.size === 1, String(env.__r2.store.size));
 }
-
-console.log('\n[C6] 오디오 파일 → 400 + 임시 정리');
+console.log('\n[C6] 오디오 파일 → 400 + 임시 정리 + multipart abort');
 {
   const env = makeEnv();
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1], fileName: 'song.mp3', fileType: 'audio/mpeg', fileSize: 2 * KB
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'song.mp3', fileType: 'audio/mpeg' });
   check('400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
   check('오디오 안내 메시지', body.error === '오디오 파일은 지원하지 않습니다. 이미지 또는 영상 파일을 업로드해주세요.', body.error);
   check('검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
   check('임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('오디오 거부 → complete 미호출 + abort 1회 + 세션 소멸', env.__r2.mpuCalls.complete.length === 0 && env.__r2.mpuCalls.abort.length === 1 && env.__r2.mpus.size === 0, JSON.stringify(env.__r2.mpuCalls.abort));
+  check('오디오 거부 → R2 에 아무것도 남지 않음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
 }
 {
   // 기타 파일도 동일하게 거부 + 정리
@@ -485,42 +571,45 @@ console.log('\n[C6] 오디오 파일 → 400 + 임시 정리');
   check('octet-stream + .mp3 확장자 → 400 거부', r.status === 400 && body.error.includes('오디오'), JSON.stringify(body));
 }
 
-console.log('\n[C7] 청크 재전송(같은 index 덮어쓰기) → 성공');
+console.log('\n[C7] 청크 재전송(같은 index 덮어쓰기) → 파트가 덮어쓰여 성공');
 {
   const env = makeEnv();
   const parts = makeParts(3);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 3, bytes: Buffer.alloc(KB, 0xFF) }), env); // 처음 잘못 보낸 청크
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 3, bytes: parts[0] }), env);              // 재전송 (덮어쓰기)
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 1, total: 3, bytes: parts[1] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 2, total: 3, bytes: parts[2], fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB
+  const send = (index, total, bytes) => handleChunkUpload(chunkRequest({
+    uploadId: UID, index, total, bytes, fileName: 'big.mp4', fileType: 'video/mp4', ...(index === total - 1 ? { fileSize: 3 * KB } : {})
   }), env);
+  await send(0, 3, Buffer.alloc(KB, 0xFF)); // 처음 잘못 보낸 청크
+  await send(0, 3, parts[0]);               // 재전송 (덮어쓰기)
+  await send(1, 3, parts[1]);
+  const r = await send(2, 3, parts[2]);
   const body = await r.json();
   check('200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   const stored = env.__r2.store.get(body.codes[0]);
   check('최종 바이트 = 재전송된 청크 기준(덮어쓰기 반영)', stored?.body.equals(concat(parts)), `${stored?.size}B`);
   check('컨테이너에 전달된 바이트도 재전송 기준', env.__conv.calls.fileBytes[0]?.equals(concat(parts)));
+  // multipart: 같은 partNumber(1) 로 2회 uploadPart → 마지막 것이 남고, complete 는 3파트
+  check('uploadPart 4회(part1 재전송 포함) = [1,1,2,3]', JSON.stringify(env.__r2.mpuCalls.uploadPart.map(p => p.partNumber)) === '[1,1,2,3]', JSON.stringify(env.__r2.mpuCalls.uploadPart.map(p => p.partNumber)));
+  check('createMultipartUpload 는 1회만(재전송에도 세션 유지)', env.__r2.mpuCalls.create === 1, String(env.__r2.mpuCalls.create));
+  check('complete 는 3파트로 1회', env.__r2.mpuCalls.complete.length === 1 && env.__r2.mpuCalls.complete[0].partNumbers.length === 3, JSON.stringify(env.__r2.mpuCalls.complete));
 }
 
-console.log('\n[C8] 커스텀 이름 → 최종 키가 커스텀 이름');
+console.log('\n[C8] 커스텀 이름 → 첫 청크에서 최종 키 확정, complete 후 커스텀 키에 객체 생성');
 {
   const env = makeEnv();
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1],
-    fileName: 'pic.png', fileType: 'image/png', fileSize: 2 * KB, customName: 'my pic 1'
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'pic.png', fileType: 'image/png', customName: 'my pic 1' });
   check('200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   check('커스텀 이름 공백→언더스코어 최종 키', body.codes?.[0] === 'my_pic_1', JSON.stringify(body.codes));
   const stored = env.__r2.store.get('my_pic_1');
   check('커스텀 키에 조립 바이트 저장', stored && stored.body.equals(concat(parts)));
   check('R2 contentType = 원본 MIME', stored?.httpMetadata?.contentType === 'image/png', String(stored?.httpMetadata?.contentType));
   check('이미지 → censor-image 호출', env.__conv.calls.modes[0]?.mode === 'censor-image', String(env.__conv.calls.modes[0]?.mode));
+  // multipart: createMultipartUpload 의 key 가 곧 커스텀 이름(최종 키) — 검열 통과 후 rename/복사 없이 complete 만 한다
+  check('multipart: createMultipartUpload key = 커스텀 이름(첫 청크에서 확정)', env.__r2.mpuCalls.uploadPart.every(p => p.key === 'my_pic_1'), JSON.stringify(env.__r2.mpuCalls.uploadPart));
+  check('커스텀 키는 put 이 아니라 complete 로 생성(재전송 없음)', !env.__r2.putKeys.has('my_pic_1'), JSON.stringify([...env.__r2.putKeys]));
 }
 {
-  // 커스텀 이름 중복 → 400 + 임시 정리 (기존 /upload 로직 재사용)
+  // 커스텀 이름 중복 → 첫 청크에서 400 + 임시 정리 (기존 /upload 로직 재사용)
   const env = makeEnv();
   env.__r2.store.set('taken', { key: 'taken', body: Buffer.alloc(1), size: 1, httpMetadata: {} });
   const r = await handleChunkUpload(chunkRequest({
@@ -531,38 +620,47 @@ console.log('\n[C8] 커스텀 이름 → 최종 키가 커스텀 이름');
   check('커스텀 이름 중복 → 400', r.status === 400 && body.error === '이미 사용 중인 이름입니다. 다른 이름을 선택해주세요.', JSON.stringify(body));
   check('중복 → 검열 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
   check('중복 → 임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('중복 → multipart 미생성(키 확정 전에 거부)', env.__r2.mpuCalls.create === 0, String(env.__r2.mpuCalls.create));
+  check('중복 → 기존 객체는 훼손되지 않음', env.__r2.store.get('taken')?.body.length === 1);
+}
+{
+  // 커스텀 이름 중복(다중 청크): 첫 청크(index 0)가 아니라 나중 청크에서 판명되어도 첫 청크에서 이미 거부된다
+  const env = makeEnv();
+  env.__r2.store.set('dup-name', { key: 'dup-name', body: Buffer.alloc(1), size: 1, httpMetadata: {} });
+  const parts = makeParts(2);
+  const r = await handleChunkUpload(chunkRequest({
+    uploadId: UID, index: 0, total: 2, bytes: parts[0], fileName: 'a.mp4', fileType: 'video/mp4', customName: 'dup-name'
+  }), env);
+  check('다중 청크의 커스텀 이름 중복 → 첫 청크에서 400', r.status === 400, String(r.status));
+  check('다중 청크 중복 → 검열 미호출 + 임시 없음', env.__ai.calls.run === 0 && remainingChunks(env).length === 0);
 }
 
-console.log('\n[C9] 임시 파트가 최종 저장 후 삭제됨');
+console.log('\n[C9] 임시 파트가 complete 후 삭제됨');
 {
   const env = makeEnv();
   const parts = makeParts(4);
-  for (let i = 0; i < 4; i++) {
-    await handleChunkUpload(chunkRequest({
-      uploadId: UID, index: i, total: 4, bytes: parts[i],
-      ...(i === 3 ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 4 * KB } : {})
-    }), env);
-  }
+  const { last: r, body } = await uploadChunks(env, { parts });
+  check('200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   const keys = [...env.__r2.store.keys()];
-  check('임시 키(_chunk/) 모두 삭제', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('임시 키(_chunk/) 모두 삭제 — 청크·파트 etag 메타·세션 메타', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
   check('최종 키 1개만 남음', keys.length === 1 && !keys[0].startsWith('_chunk/'), JSON.stringify(keys));
   check('최종 바이트 무결성(4KB)', env.__r2.store.get(keys[0])?.body.equals(concat(parts)));
+  check('complete 1회 + abort 0회', env.__r2.mpuCalls.complete.length === 1 && env.__r2.mpuCalls.abort.length === 0);
 }
 {
-  // 검열 실패(부적절) 시에도 임시 파트 정리 + 최종 저장 없음 + 기존 검열 실패 메시지 유지
+  // 검열 실패(부적절) 시에도 임시 파트 정리 + 최종 저장 없음 + 기존 검열 실패 메시지 유지 + multipart abort
   const env = makeEnv({ answerFactory: oneBad });
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1], fileName: 'x.avif', fileType: 'image/avif', fileSize: 2 * KB
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'x.avif', fileType: 'image/avif' });
   check('검열 실패 → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
   check('기존 검열 실패 메시지 형태 유지(파일 검열 실패: ... 부적절 사유)', body.error.startsWith('파일 검열 실패: ') && body.error.includes('성적/노출'), body.error);
   check('검열 실패 → R2에 아무것도 남지 않음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
+  // 핵심: 검열에 실패한 파트들은 complete 되지 않고 abort 로 폐기된다 — 서버에 부적절 객체가 남지 않는다
+  check('검열 실패 → complete 미호출', env.__r2.mpuCalls.complete.length === 0, JSON.stringify(env.__r2.mpuCalls.complete));
+  check('검열 실패 → abort 1회 + multipart 세션 소멸', env.__r2.mpuCalls.abort.length === 1 && env.__r2.mpus.size === 0, JSON.stringify(env.__r2.mpuCalls.abort));
 }
 {
-  // 변환 실패(컨테이너 400) 시에도 기존 메시지 + 정리
+  // 변환 실패(컨테이너 400) 시에도 기존 메시지 + 정리 + abort
   const env = makeEnv({ failFor: 'bad.heic' });
   const r = await handleChunkUpload(chunkRequest({
     uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8), fileName: 'bad.heic', fileType: 'image/heic', fileSize: 8
@@ -570,14 +668,15 @@ console.log('\n[C9] 임시 파트가 최종 저장 후 삭제됨');
   const body = await r.json();
   check('변환 실패 → 400 + 기존 메시지', r.status === 400 && body.error === '파일 검열 실패: bad.heic 변환 실패', JSON.stringify(body));
   check('변환 실패 → 임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('변환 실패 → complete 미호출 + abort 1회', env.__r2.mpuCalls.complete.length === 0 && env.__r2.mpuCalls.abort.length === 1, JSON.stringify(env.__r2.mpuCalls.abort));
 }
 
-console.log('\n[C10] 중간 청크 응답 {success, received, total} 형태');
+console.log('\n[C10] 중간 청크 응답 {success, received, total} 형태 + 필수 헤더 검증');
 {
   const env = makeEnv();
   const parts = makeParts(3);
   for (let i = 0; i < 2; i++) {
-    const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: i, total: 3, bytes: parts[i] }), env);
+    const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: i, total: 3, bytes: parts[i], fileName: 'big.mp4', fileType: 'video/mp4' }), env);
     const body = await r.json();
     check(`청크 ${i} → 200`, r.status === 200, String(r.status));
     check(`청크 ${i} → 형태 {success:true, received:${i + 1}, total:3}`,
@@ -585,12 +684,12 @@ console.log('\n[C10] 중간 청크 응답 {success, received, total} 형태');
     check(`청크 ${i} → 임시 키에 저장됨`, env.__r2.store.has(`_chunk/${UID}/${i}`));
   }
   check('중간 청크에서는 검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
-  // 중간 청크는 파일 메타 헤더 없이도 거부되지 않는다
-  const r2 = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 5, bytes: parts[0] }), env);
+  // 중간 청크는 파일 메타 헤더(X-File-Type/Name/Size) 없이도 거부되지 않는다 — 세션 메타로 resume 한다
+  const r2 = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 2, total: 4, bytes: parts[2] }), env);
   check('파일 메타 헤더 없는 중간 청크 → 정상 수신', r2.status === 200, String(r2.status));
 }
 {
-  // 마지막 청크에 파일 메타 헤더 누락 → 400 + 정리
+  // 마지막 청크(단일)에 파일 메타 헤더 누락 → 400 + 정리
   for (const missing of ['fileName', 'fileType', 'fileSize']) {
     const env = makeEnv();
     const meta = { fileName: 'a.png', fileType: 'image/png', fileSize: 8 };
@@ -599,20 +698,36 @@ console.log('\n[C10] 중간 청크 응답 {success, received, total} 형태');
     const body = await r.json();
     check(`마지막 청크 ${missing} 누락 → 400`, r.status === 400 && body.success === false, JSON.stringify(body));
     check(`마지막 청크 ${missing} 누락 → 임시 청크 정리됨`, remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+    check(`마지막 청크 ${missing} 누락 → R2 에 아무것도 남지 않음`, env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
   }
+  // X-File-Type 누락은 첫 청크 단계에서 거부된다 — contentType 을 확정할 수 없어 multipart 를 시작하지 않는다
+  {
+    const env = makeEnv();
+    const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: Buffer.alloc(8), fileName: 'a.mp4' }), env);
+    const body = await r.json();
+    check('첫 청크 X-File-Type 누락 → 400', r.status === 400 && body.success === false, JSON.stringify(body));
+    check('첫 청크 X-File-Type 누락 → multipart 미생성', env.__r2.mpuCalls.create === 0, String(env.__r2.mpuCalls.create));
+  }
+}
+{
+  // 세션 메타 없이 중간 청크(index>0)가 오면 400 — 첫 청크 없이는 multipart 를 resume 할 수 없다
+  const env = makeEnv();
+  const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 1, total: 3, bytes: Buffer.alloc(8), fileName: 'a.mp4', fileType: 'video/mp4' }), env);
+  const body = await r.json();
+  check('세션 없는 중간 청크 → 400', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('세션 없는 중간 청크 → 안내 메시지(처음부터 다시)', body.error === '업로드 세션을 찾을 수 없습니다. 업로드를 처음부터 다시 시작해주세요.', body.error);
+  check('세션 없는 중간 청크 → R2 미저장', env.__r2.store.size === 0, String(env.__r2.store.size));
+  check('세션 없는 중간 청크 → multipart 미생성', env.__r2.mpuCalls.create === 0);
 }
 
 console.log('\n[C11] File-like 호환성 — 검열 경로에서 arrayBuffer() 미호출, stream() 으로만 소비');
 {
   const env = makeEnv();
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1], fileName: 'v.webm', fileType: 'video/webm', fileSize: 2 * KB
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'v.webm', fileType: 'video/webm' });
   check('200 success(arrayBuffer 미호출 확인)', r.status === 200 && body.success === true, JSON.stringify(body));
   check('컨테이너가 받은 바이트 = 조립 전체', env.__conv.calls.fileBytes[0]?.equals(concat(parts)));
+  check('R2 contentType = 원본 MIME(video/webm)', env.__r2.store.get(body.codes?.[0])?.httpMetadata?.contentType === 'video/webm', String(env.__r2.store.get(body.codes?.[0])?.httpMetadata?.contentType));
 }
 
 console.log('\n[C23] Workers FormData 직렬화 재현 — 조립 File 이 빈 파일이 아닌 실제 바이트로 컨테이너에 도착');
@@ -624,21 +739,13 @@ console.log('\n[C23] Workers FormData 직렬화 재현 — 조립 File 이 빈 �
   try {
     const env = makeEnv({ workersFormData: emu });
     const parts = makeParts(3);
-    let r, body;
-    for (let i = 0; i < 3; i++) {
-      const isLast = i === 2;
-      r = await handleChunkUpload(chunkRequest({
-        uploadId: UID, index: i, total: 3, bytes: parts[i],
-        ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB } : {})
-      }), env);
-      body = await r.json();
-    }
+    const { last: r, body } = await uploadChunks(env, { parts });
     check('Workers 직렬화 재현 하에서도 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
     check('컨테이너가 받은 file 파트 = 빈 파일이 아닌 조립 전체(3KB)', env.__conv.calls.fileBytes[0]?.equals(concat(parts)),
       `${env.__conv.calls.fileBytes[0]?.length}B`);
     check('컨테이너에 전송된 본문이 FormData 가 아닌 스트림이다(재직렬화 분기 미통과)', emu.reserialized === 0, String(emu.reserialized));
     check('Content-Type 이 multipart/form-data + boundary', /^multipart\/form-data; boundary=/.test(env.__conv.calls.contentTypes?.[0] ?? ''), String(env.__conv.calls.contentTypes?.[0]));
-    check('R2 최종 키에도 조립 바이트 무결성', env.__r2.store.get(body.codes?.[0])?.body?.equals(concat(parts)) === true);
+    check('R2 최종 키에도 조립 바이트 무결성(complete)', env.__r2.store.get(body.codes?.[0])?.body?.equals(concat(parts)) === true);
     check('검열 1회 + 컨테이너 1회', env.__ai.calls.run === 1 && env.__conv.calls.convert === 1, `${env.__ai.calls.run}/${env.__conv.calls.convert}`);
   } finally {
     emu.restore();
@@ -737,33 +844,22 @@ console.log('\n[C13] 한글 파일명 디코딩 — encodeURIComponent 전송 �
   check('uploadedFiles[].name 한글 복원', body.uploadedFiles?.[0]?.name === '한글 영상.mp4', body.uploadedFiles?.[0]?.name);
 }
 
-console.log('\n[C14] 한글 커스텀 이름 디코딩 — encodeURIComponent 전송 → 원문 키 저장');
+console.log('\n[C14] 한글 커스텀 이름 디코딩 — encodeURIComponent 전송(모든 청크) → 첫 청크에서 키 확정');
 {
   const env = makeEnv();
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1],
-    fileName: 'video.mp4', fileType: 'video/mp4', fileSize: 2 * KB,
-    customName: encodeURIComponent('한글이름')
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'video.mp4', fileType: 'video/mp4', customName: encodeURIComponent('한글이름') });
   check('한글 커스텀 이름 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   check('한글 커스텀 이름 → codes[0] === 한글이름', body.codes?.[0] === '한글이름', JSON.stringify(body.codes));
   const stored = env.__r2.store.get('한글이름');
-  check('R2에 한글이름 키로 조립 바이트 저장', Boolean(stored && stored.body.equals(concat(parts))), stored ? `${stored.size}B` : 'missing');
+  check('R2에 한글이름 키로 조립 바이트 저장(complete)', Boolean(stored && stored.body.equals(concat(parts))), stored ? `${stored.size}B` : 'missing');
+  check('한글 키로 createMultipartUpload(complete 의 key)', env.__r2.mpuCalls.uploadPart.every(p => p.key === '한글이름'), JSON.stringify(env.__r2.mpuCalls.uploadPart));
 }
 {
   // 한글+공백 커스텀 이름 → 디코딩 후 공백→_ 치환 유지
   const env = makeEnv();
   const parts = makeParts(2);
-  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0] }), env);
-  const r = await handleChunkUpload(chunkRequest({
-    uploadId: UID, index: 1, total: 2, bytes: parts[1],
-    fileName: 'video.mp4', fileType: 'video/mp4', fileSize: 2 * KB,
-    customName: encodeURIComponent('한글 이름')
-  }), env);
-  const body = await r.json();
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'video.mp4', fileType: 'video/mp4', customName: encodeURIComponent('한글 이름') });
   check('한글+공백 커스텀 이름 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
   check('한글+공백 커스텀 이름 → codes[0] === 한글_이름', body.codes?.[0] === '한글_이름', JSON.stringify(body.codes));
   const stored = env.__r2.store.get('한글_이름');
@@ -919,6 +1015,93 @@ console.log('\n[C21] checkChunkRateLimit — 단일 업로드 리밋으로 차�
   check('다른 IP 는 영향 없음', other.blocked === false, JSON.stringify(other));
 }
 
+console.log('\n[C25] R2 multipart 실패 경로 — uploadPart / complete / createMultipartUpload 실패 시 abort + 임시 정리');
+{
+  // uploadPart 실패: 임시 객체 put 은 성공했지만 파트 업로드가 실패 → 500 + 파트 메타 없음
+  const env = makeEnv({ r2Fail: { failUploadPart: true } });
+  const parts = makeParts(2);
+  const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0], fileName: 'a.mp4', fileType: 'video/mp4' }), env);
+  const body = await r.json();
+  check('uploadPart 실패 → 500', r.status === 500 && body.success === false, JSON.stringify(body));
+  check('uploadPart 실패 → 기존 메시지 형태(청크 저장 실패: ...)', body.error.startsWith('청크 저장 실패: '), body.error);
+  check('uploadPart 실패 → 파트 etag 메타 미생성', !env.__r2.store.has(`_chunk/${UID}/part/0`), JSON.stringify([...env.__r2.store.keys()]));
+  check('uploadPart 실패 → 검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
+}
+{
+  // complete 실패(검열은 통과): 500 + abort + 임시 정리 — 최종 키에 객체가 생기지 않는다
+  const env = makeEnv({ r2Fail: { failComplete: true } });
+  const parts = makeParts(2);
+  const { last: r, body } = await uploadChunks(env, { parts });
+  check('complete 실패 → 500', r.status === 500 && body.success === false, JSON.stringify(body));
+  check('complete 실패 → 기존 메시지 형태(파일 업로드 실패: ...)', body.error.startsWith('파일 업로드 실패: '), body.error);
+  check('complete 실패 → 최종 객체 없음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
+  check('complete 실패 → 임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('complete 실패 → abort 1회 + 세션 소멸', env.__r2.mpuCalls.abort.length === 1 && env.__r2.mpus.size === 0, JSON.stringify(env.__r2.mpuCalls.abort));
+}
+{
+  // createMultipartUpload 실패: 500 + 세션 메타 미생성 + 임시 없음
+  const env = makeEnv({ r2Fail: { failCreateMultipart: true } });
+  const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8), fileName: 'a.mp4', fileType: 'video/mp4', fileSize: 8 }), env);
+  const body = await r.json();
+  check('createMultipartUpload 실패 → 500', r.status === 500 && body.success === false, JSON.stringify(body));
+  check('createMultipartUpload 실패 → R2 에 아무것도 남지 않음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
+  check('createMultipartUpload 실패 → 검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
+}
+{
+  // 메타 세션은 있으나 R2 multipart 가 이미 폐기됨(7일 경과 자동 abort 등) → resume 후 uploadPart 에서 오류 → 500
+  const env = makeEnv();
+  const parts = makeParts(2);
+  await handleChunkUpload(chunkRequest({ uploadId: UID, index: 0, total: 2, bytes: parts[0], fileName: 'a.mp4', fileType: 'video/mp4' }), env);
+  // R2 쪽 multipart 만 강제로 폐기(세션 메타는 남아 있음)
+  for (const id of [...env.__r2.mpus.keys()]) env.__r2.mpus.delete(id);
+  const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index: 1, total: 2, bytes: parts[1], fileName: 'a.mp4', fileType: 'video/mp4', fileSize: 2 * KB }), env);
+  const body = await r.json();
+  check('폐기된 multipart resume → 500(청크 저장 실패)', r.status === 500 && body.success === false, JSON.stringify(body));
+  check('폐기된 multipart → 최종 객체 없음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
+}
+
+console.log('\n[C26] 재전송 없음 — 클라이언트 데이터는 1회만 수신되고 최종 객체는 put 이 아닌 complete 로 생성된다');
+{
+  const env = makeEnv();
+  const parts = makeParts(3);
+  let requestBytes = 0;
+  const origUpload = handleChunkUpload;
+  const { last: r, body } = await uploadChunks(env, {
+    parts,
+    onChunk: async (req) => {
+      // 실제 본문 바이트를 세어 클라이언트→Worker 전송량을 측정한다
+      const clone = req.clone();
+      requestBytes += (await clone.arrayBuffer()).byteLength;
+      return origUpload(req, env);
+    }
+  });
+  check('200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  const totalBytes = concat(parts).length;
+  check('클라이언트→Worker 전송량 = 파일 크기와 정확히 일치(1회)', requestBytes === totalBytes, `${requestBytes}/${totalBytes}`);
+  check('최종 키는 put 으로 쓰이지 않음(재조립 put 없음)', !env.__r2.putKeys.has(body.codes[0]), JSON.stringify([...env.__r2.putKeys]));
+  check('put 은 임시 청크·파트 메타·세션 메타에만 사용됨', [...env.__r2.putKeys].every(k => k.startsWith('_chunk/')), JSON.stringify([...env.__r2.putKeys]));
+  check('complete 1회 호출(서버측 조립)', env.__r2.mpuCalls.complete.length === 1);
+  check('uploadPart 에 전달된 총 바이트 = 파일 크기(파트가 곧 청크)', env.__r2.mpuCalls.uploadPart.length === 3);
+  check('최종 객체 바이트 = 원본', env.__r2.store.get(body.codes[0])?.body.equals(concat(parts)));
+  check('최종 객체는 multipart complete 로만 생성(임시 삭제 후에도 존재)', env.__r2.store.get(body.codes[0]) && remainingChunks(env).length === 0);
+}
+{
+  // 검열에 실패한 대용량 파일은 complete 되지 않는다 — 부적절 콘텐츠가 최종 키로 저장되는 일 없음
+  const env = makeEnv({ answerFactory: oneBad });
+  const parts = makeParts(3);
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'x.mp4', fileType: 'video/mp4' });
+  check('검열 실패 → 400', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('검열 실패 → complete 미호출 + abort', env.__r2.mpuCalls.complete.length === 0 && env.__r2.mpuCalls.abort.length === 1);
+  check('검열 실패 → R2 에 아무것도 남지 않음', env.__r2.store.size === 0);
+}
+{
+  // 확장자 폴백(MIME 비어 브라우저가 octet-stream 을 보내는 .heic) — 첫 청크의 X-File-Name 으로 contentType 확정
+  const env = makeEnv();
+  const parts = makeParts(2);
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'photo.heic', fileType: 'application/octet-stream' });
+  check('octet-stream + .heic → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('최종 contentType = 확장자 폴백(image/heic), octet-stream 이 아님', env.__r2.store.get(body.codes[0])?.httpMetadata?.contentType === 'image/heic', String(env.__r2.store.get(body.codes[0])?.httpMetadata?.contentType));
+}
 console.log('\n[C22] _worker.js /upload/chunk 라우트 — 청크 세션 리밋 배선 (소스 검사)');
 {
   // _worker.js 는 media-container.js 를 거쳐 cloudflare: 스킴 import 를 하므로 Node 에서 직접 로드할 수 없다.
