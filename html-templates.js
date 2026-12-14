@@ -798,7 +798,8 @@ export function renderApiDocs(host) {
     <ul>
       <li>이미지: JPEG, PNG, GIF, WebP, AVIF, HEIC/HEIF, JPEG XL, TIFF, BMP, SVG 등 모든 이미지 형식</li>
       <li>동영상: MP4, WebM, MOV, AVI, MKV 등 모든 동영상 형식 (오디오 전용 파일 제외)</li>
-      <li>파일당 최대 500MB</li>
+      <li>파일당 최대 10GB</li>
+      <li>50MB 초과 파일은 자동으로 50MB 청크로 분할 업로드됩니다. (최대 10GB)</li>
     </ul>
     
     <h4>응답</h4>

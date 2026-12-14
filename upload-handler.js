@@ -21,13 +21,13 @@ const AUDIO_EXTENSION_TYPES = ['mp3', 'wav', 'flac', 'm4a', 'aac', 'opus'];
 const GENERIC_TYPES = ['', 'application/octet-stream'];
 
 // 파일 1개당 업로드 상한
-const MAX_FILE_BYTES = 500 * 1024 * 1024;
+const MAX_FILE_BYTES = 10737418240; // 10GB (청크 업로드 상한과 동일)
 
 // 청크 업로드(/upload/chunk) 상수 — 청크는 각각 별도 요청으로 보내져 플랜별 요청 본문 한도를 우회한다
 const CHUNK_PREFIX = '_chunk';
 const CHUNK_MAX_BYTES = 50 * 1024 * 1024; // 청크 1개 상한
-const CHUNK_UPLOAD_MAX_BYTES = 2147483648; // 조립 결과 상한 2GB
-const CHUNK_MAX_PARTS = 40000; // 2GB / 50MB
+const CHUNK_UPLOAD_MAX_BYTES = 10737418240; // 조립 결과 상한 10GB
+const CHUNK_MAX_PARTS = 220000; // 10GB / 50MB = 204800 + 여유
 const UPLOAD_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 
 function fileExtension(name) {
@@ -75,10 +75,10 @@ export async function handleUpload(request, env) {
     });
   }
 
-  // 1개 파일당 500MB 상한
+  // 1개 파일당 10GB 상한
   for (const file of files) {
     if (file.size > MAX_FILE_BYTES) {
-      return new Response(JSON.stringify({ success: false, error: '파일 크기가 500MB를 초과하여 업로드할 수 없습니다.' }), {
+      return new Response(JSON.stringify({ success: false, error: '파일 크기가 10GB를 초과하여 업로드할 수 없습니다.' }), {
         status: 400, headers: { 'Content-Type': 'application/json' }
       });
     }
@@ -338,11 +338,15 @@ function chunkKey(uploadId, index) {
 async function deleteChunks(env, uploadId, total) {
   const keys = [];
   for (let i = 0; i < total; i++) keys.push(chunkKey(uploadId, i));
-  try {
-    await env.IMAGES.delete(keys);
-  } catch (e) {
-    // 일괄 삭제 미지원/실패 시 개별 삭제로 폴백
-    await Promise.allSettled(keys.map(k => env.IMAGES.delete(k)));
+  // R2 일괄 delete 는 호출당 최대 1000개 키까지이므로 1000개씩 나눠 삭제한다
+  for (let i = 0; i < keys.length; i += 1000) {
+    const batch = keys.slice(i, i + 1000);
+    try {
+      await env.IMAGES.delete(batch);
+    } catch (e) {
+      // 일괄 삭제 미지원/실패 시 해당 배치만 개별 삭제로 폴백
+      await Promise.allSettled(batch.map(k => env.IMAGES.delete(k)));
+    }
   }
 }
 
@@ -430,7 +434,7 @@ export async function handleChunkUpload(request, env) {
   }
 
   // ---- 마지막 청크 ----
-  // a) 파일 메타데이터 필수 검증 + 총 크기 상한 (2GB)
+  // a) 파일 메타데이터 필수 검증 + 총 크기 상한 (10GB)
   // 프론트엔드가 비ASCII 파일명을 encodeURIComponent로 전송하므로 디코딩 (헤더는 ISO-8859-1만 허용)
   let fileName = request.headers.get('X-File-Name') || '';
   try { fileName = decodeURIComponent(fileName); } catch (e) { /* 인코딩이 아닌 원문은 그대로 사용 */ }
@@ -443,7 +447,7 @@ export async function handleChunkUpload(request, env) {
   const fileSize = Number(fileSizeStr);
   if (fileSize > CHUNK_UPLOAD_MAX_BYTES) {
     await deleteChunks(env, uploadId, total);
-    return chunkJson({ success: false, error: '파일 크기가 2GB를 초과하여 업로드할 수 없습니다.' }, 400);
+    return chunkJson({ success: false, error: '파일 크기가 10GB를 초과하여 업로드할 수 없습니다.' }, 400);
   }
 
   // b) 전 파트 존재 확인

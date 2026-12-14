@@ -1,4 +1,4 @@
-// 업로드 핸들러 테스트 — 모든 이미지/영상 형식 허용 + 확장자 폴백 + 오디오/기타 거부 + 500MB 상한
+// 업로드 핸들러 테스트 — 모든 이미지/영상 형식 허용 + 확장자 폴백 + 오디오/기타 거부 + 10GB 상한
 // env.IMAGES(R2) 메모리 목, env.AI 목, env.MEDIA_CONVERTER 목으로 handleUpload를 직접 호출한다.
 import { handleUpload } from '../upload-handler.js';
 
@@ -92,7 +92,7 @@ function rawFormData(files, customName) {
   return fd;
 }
 const small = (name, type) => new File([new Uint8Array(16)], name, { type });
-// 크기만 재정의한 File (500MB 초과 케이스 — 실제 대용량 버퍼 할당 없이 size만 크게)
+// 크기만 재정의한 File (10GB 초과 케이스 — 실제 대용량 버퍼 할당 없이 size만 크게)
 function sizedFile(name, type, size) {
   const f = small(name, type);
   Object.defineProperty(f, 'size', { value: size });
@@ -169,25 +169,25 @@ console.log('\n[U4] 기타 파일(exe/pdf/확장자 없음) → 400 한국어 �
   }
 }
 
-console.log('\n[U5] 파일당 500MB 상한');
+console.log('\n[U5] 파일당 10GB 상한');
 {
   const env = makeEnv();
-  const r = await handleUpload(request([sizedFile('big.mp4', 'video/mp4', 500 * 1024 * 1024 + 1)], undefined, { raw: true }), env);
+  const r = await handleUpload(request([sizedFile('big.mp4', 'video/mp4', 10737418240 + 1)], undefined, { raw: true }), env);
   const body = await r.json();
-  check('500MB+1B → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
-  check('500MB 안내 메시지', body.error.includes('500MB'), body.error);
+  check('10GB+1B → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('10GB 안내 메시지', body.error.includes('10GB'), body.error);
   check('검열/변환/R2 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0 && env.__r2.store.size === 0);
 }
 {
   const env = makeEnv();
-  const r = await handleUpload(request([sizedFile('edge.mp4', 'video/mp4', 500 * 1024 * 1024)], undefined, { raw: true }), env);
+  const r = await handleUpload(request([sizedFile('edge.mp4', 'video/mp4', 10737418240)], undefined, { raw: true }), env);
   const body = await r.json();
-  check('정확히 500MB → 허용', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('정확히 10GB → 허용', r.status === 200 && body.success === true, JSON.stringify(body));
 }
 {
   // 여러 파일 중 하나만 초과 → 전체 거부 (기존 형식 검사와 동일한 즉시 중단 동작)
   const env = makeEnv();
-  const r = await handleUpload(request([small('ok.png', 'image/png'), sizedFile('big.mov', 'video/quicktime', 500 * 1024 * 1024 + 1)], undefined, { raw: true }), env);
+  const r = await handleUpload(request([small('ok.png', 'image/png'), sizedFile('big.mov', 'video/quicktime', 10737418240 + 1)], undefined, { raw: true }), env);
   check('다중 업로드 중 1개 초과 → 400 거부', r.status === 400, String(r.status));
 }
 

@@ -3,6 +3,7 @@
 // 목 구성: env.IMAGES(R2) 메모리 목(get/put/head/delete, put 은 스트림을 소비해 저장),
 //         env.AI 목, env.MEDIA_CONVERTER 목(실제 컨테이너처럼 multipart 본문을 파싱해 file 파트를 읽는다).
 import { handleChunkUpload } from '../upload-handler.js';
+import { checkChunkRateLimit, checkRateLimit, cleanupOldData } from '../rate-limiter.js';
 
 const CATS = ['nudity','partial_nudity','violence','gore','drugs','hate',
               'harassment','self_harm','illegal','spam','child_exploitation','extremist'];
@@ -13,13 +14,15 @@ let passed=0, failed=0;
 const check=(n,c,e='')=>{ c?(passed++,console.log('  PASS  '+n)):(failed++,console.log('  FAIL  '+n+' '+e)); };
 
 // --- R2 메모리 목: 실제 R2 계약과 동일 — get().body 는 ReadableStream<Uint8Array>, head() 는 size ---
-function mockR2() {
+function mockR2({ failBatchOfSize = 0 } = {}) {
   const store = new Map();
+  const deleteCalls = []; // delete 호출당 키 수 (단일 키 폴백은 1)
   const toStream = (buf) => new ReadableStream({
     start(c) { for (let o = 0; o < buf.length; o += 256) c.enqueue(new Uint8Array(buf.subarray(o, o + 256))); c.close(); }
   });
   return {
     store,
+    deleteCalls,
     get: async (key) => {
       const e = store.get(key);
       return e ? { key, size: e.body.length, httpMetadata: e.httpMetadata, body: toStream(e.body) } : null;
@@ -33,7 +36,12 @@ function mockR2() {
       store.set(key, { key, body: buf, size: buf.length, httpMetadata: opts?.httpMetadata ?? {}, sizeOpt: opts?.size });
       return { key, size: buf.length };
     },
-    delete: async (keys) => { for (const k of [].concat(keys)) store.delete(k); }
+    delete: async (keys) => {
+      const list = [].concat(keys);
+      deleteCalls.push(list.length);
+      if (failBatchOfSize && list.length === failBatchOfSize) throw new Error('일괄 delete 실패(목)');
+      for (const k of list) store.delete(k);
+    }
   };
 }
 
@@ -90,8 +98,8 @@ function mockAI(answerFactory = allFalse) {
   return { AI, calls };
 }
 
-function makeEnv({ answerFactory, failFor } = {}) {
-  const r2 = mockR2();
+function makeEnv({ answerFactory, failFor, r2FailBatchOfSize } = {}) {
+  const r2 = mockR2(r2FailBatchOfSize ? { failBatchOfSize: r2FailBatchOfSize } : {});
   const conv = mockConverter({ failFor });
   const ai = mockAI(answerFactory);
   const env = { IMAGES: r2, MEDIA_CONVERTER: conv.binding, AI: ai.AI };
@@ -174,7 +182,7 @@ console.log('\n[C2] 청크 누락(1번 빠짐) → 400 누락 안내');
 
 console.log('\n[C3] index/total 불일치(index≥total) → 400');
 {
-  for (const [index, total] of [[3, 3], [5, 2], [1, 0], [0, 40001]]) {
+  for (const [index, total] of [[3, 3], [5, 2], [1, 0], [0, 220001]]) {
     const env = makeEnv();
     const r = await handleChunkUpload(chunkRequest({ uploadId: UID, index, total, bytes: Buffer.alloc(8) }), env);
     const body = await r.json();
@@ -211,27 +219,27 @@ console.log('\n[C4] uploadId 형식 오류 → 400');
   }
 }
 
-console.log('\n[C5] 총 크기 2GB 초과(헤더로) → 400');
+console.log('\n[C5] 총 크기 10GB 초과(헤더로) → 400');
 {
   const env = makeEnv();
   const r = await handleChunkUpload(chunkRequest({
     uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8),
-    fileName: 'huge.mp4', fileType: 'video/mp4', fileSize: 2147483648 + 1
+    fileName: 'huge.mp4', fileType: 'video/mp4', fileSize: 10737418240 + 1
   }), env);
   const body = await r.json();
-  check('2GB+1B → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
-  check('2GB 초과 안내 메시지', body.error.includes('2GB'), body.error);
+  check('10GB+1B → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('10GB 초과 안내 메시지', body.error.includes('10GB'), body.error);
   check('검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
   check('임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
 }
 {
-  // 정확히 2GB(헤더) → 허용
+  // 정확히 10GB(헤더) → 허용
   const env = makeEnv();
   const r = await handleChunkUpload(chunkRequest({
     uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8, 1),
-    fileName: 'edge.mp4', fileType: 'video/mp4', fileSize: 2147483648
+    fileName: 'edge.mp4', fileType: 'video/mp4', fileSize: 10737418240
   }), env);
-  check('정확히 2GB(헤더) → 허용', r.status === 200, String(r.status));
+  check('정확히 10GB(헤더) → 허용', r.status === 200, String(r.status));
 }
 {
   // 청크 1개가 50MB 초과(Content-Length 선검사) → 거부, R2 미저장
@@ -246,6 +254,56 @@ console.log('\n[C5] 총 크기 2GB 초과(헤더로) → 400');
   const body = await r.json();
   check('청크 50MB 초과(Content-Length) → 거부', r.status === 413 && body.success === false, JSON.stringify(body));
   check('R2 미저장', env.__r2.store.size === 0, String(env.__r2.store.size));
+}
+
+console.log('\n[C15] R2 일괄 delete 1000개 제한 — 2500청크(각 1바이트) 전송 → 1000/1000/500 배치 삭제');
+{
+  // 실제 프로토콜대로 2500청크를 1바이트씩 순차 전송 (마지막 청크에서 조립 → 검열 → 정리)
+  // 목 R2 는 delete 호출당 키 수를 deleteCalls 에 기록한다
+  const env = makeEnv();
+  const TOTAL = 2500;
+  const parts = Array.from({ length: TOTAL }, (_, i) => Buffer.from([i & 0xff]));
+  let r, body;
+  for (let i = 0; i < TOTAL; i++) {
+    const isLast = i === TOTAL - 1;
+    r = await handleChunkUpload(chunkRequest({
+      uploadId: UID, index: i, total: TOTAL, bytes: parts[i],
+      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: TOTAL } : {})
+    }), env);
+    body = await r.json();
+  }
+  check('2500청크 업로드 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('조립 바이트 무결성(2500B)', env.__r2.store.get(body.codes[0])?.body.equals(concat(parts)));
+  // 일괄 delete 는 1000개씩 3회(1000, 1000, 500) 호출되어야 한다 — 2500개를 한 번에 보내지 않는다
+  const calls = env.__r2.deleteCalls;
+  check('일괄 delete 가 1000개씩 배치로 호출됨 [1000,1000,500]', JSON.stringify(calls) === JSON.stringify([1000, 1000, 500]), JSON.stringify(calls));
+  check('어떤 delete 호출도 1000개를 초과하지 않음', calls.every((n) => n <= 1000), JSON.stringify(calls));
+  check('임시 청크 전부 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('최종 키 1개만 남음', env.__r2.store.size === 1, String(env.__r2.store.size));
+}
+{
+  // 배치 1개(1000개)가 일괄 delete 에서 실패 → 해당 배치만 개별 삭제로 폴백, 나머지 배치는 정상 일괄 삭제
+  const env = makeEnv({ r2FailBatchOfSize: 1000 });
+  const TOTAL = 1500;
+  const parts = Array.from({ length: TOTAL }, (_, i) => Buffer.from([i & 0xff]));
+  let r, body;
+  for (let i = 0; i < TOTAL; i++) {
+    const isLast = i === TOTAL - 1;
+    r = await handleChunkUpload(chunkRequest({
+      uploadId: UID, index: i, total: TOTAL, bytes: parts[i],
+      ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: TOTAL } : {})
+    }), env);
+    body = await r.json();
+  }
+  check('1500청크 업로드 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  // 목은 정확히 1000개짜리 배치에서만 실패 → 첫 배치(1000개)만 개별 폴백, 둘째 배치(500개)는 정상 일괄 삭제
+  const calls = env.__r2.deleteCalls;
+  check('1000개 초과 호출 없음', calls.every((n) => n <= 1000), JSON.stringify(calls));
+  check('실패한 첫 배치만 개별 삭제로 폴백(단일 키 정확히 1000회)', calls.filter((n) => n === 1).length === 1000, JSON.stringify(calls));
+  check('나머지 배치(500개)는 일괄 삭제 1회로 정상 처리', calls.filter((n) => n === 500).length === 1, JSON.stringify(calls));
+  check('호출 순서 = [1000(실패), 1×1000(폴백), 500]', JSON.stringify([calls[0], calls[1], calls[1000], calls[1001], calls.length]) === JSON.stringify([1000, 1, 1, 500, 1002]), JSON.stringify(calls));
+  check('임시 청크 전부 정리됨(폴백 포함)', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('최종 키 1개만 남음', env.__r2.store.size === 1, String(env.__r2.store.size));
 }
 
 console.log('\n[C6] 오디오 파일 → 400 + 임시 정리');
@@ -491,5 +549,164 @@ console.log('\n[C14] 한글 커스텀 이름 디코딩 — encodeURIComponent �
   check('R2에 my_video_2 키로 저장', Boolean(stored && stored.body.equals(concat(parts))), stored ? `${stored.size}B` : 'missing');
 }
 
+// ==============================
+// 청크 레이트 리밋 (세션 단위) — rate-limiter.js 의 모듈 전역 Map 을 쓰므로
+// 케이스마다 고유 IP 를 써서 서로 격리한다. 무활동 정리 케이스는 Date.now 를 조작한다.
+// ==============================
+const sess = (ip, n) => `${ip}-sess${n}`;
+
+console.log('\n[C16] checkChunkRateLimit — 같은 세션(uploadId)의 청크는 몇 번을 보내도 통과');
+{
+  const ip = '10.16.1.1';
+  const id = 'aaaaaaaa-1111';
+  let allOk = true;
+  // 10GB=205청크 보다 훨씬 많은 300회 — 기존 단일 리밋(분당 20개)이었다면 21번째부터 막혀야 한다
+  for (let i = 0; i < 300; i++) {
+    const r = checkChunkRateLimit(ip, id);
+    if (r.blocked) { allOk = false; break; }
+  }
+  check('같은 uploadId 300회 반복 → 전부 통과', allOk);
+}
+
+console.log('\n[C17] checkChunkRateLimit — 동시 업로드 세션 5개 초과 → 6번째 차단');
+{
+  const ip = '10.17.1.1';
+  for (let n = 1; n <= 5; n++) {
+    check(`새 세션 ${n}개째 → 통과`, checkChunkRateLimit(ip, sess(ip, n)).blocked === false);
+  }
+  const r6 = checkChunkRateLimit(ip, sess(ip, 6));
+  check('새 세션 6개째 → 차단', r6.blocked === true, JSON.stringify(r6));
+  check('차단 사유 = 동시 업로드 5개 초과', r6.reason === '동시 업로드 5개 초과', r6.reason);
+  check('remainingTime = 60', r6.remainingTime === 60, String(r6.remainingTime));
+  // 거부된 세션은 등록되지 않았으므로 활성 세션 수는 그대로 5개 — 기존 세션은 계속 통과한다
+  check('차단 후에도 기존 세션 청크는 통과', checkChunkRateLimit(ip, sess(ip, 1)).blocked === false);
+  const r7 = checkChunkRateLimit(ip, sess(ip, 7));
+  check('여전히 새 세션은 차단(등록 안 됨)', r7.blocked === true && r7.reason === '동시 업로드 5개 초과', JSON.stringify(r7));
+}
+
+console.log('\n[C18] checkChunkRateLimit — 동시 세션 상한과 세션 수명');
+{
+  // 설계상 활성 세션은 1시간 무활동 전까지 유지되므로, "1분 내 시작된 세션"은 항상 활성 세션이다.
+  // 따라서 새 세션이 연달아 시작되면 동시 상한(5)이 1분 상한(10)보다 항상 먼저 걸린다.
+  const ip = '10.18.1.1';
+  const realNow = Date.now;
+  let t = 1700000000000;
+  Date.now = () => t;
+  try {
+    const results = [];
+    for (let n = 1; n <= 11; n++) results.push(checkChunkRateLimit(ip, sess(ip, n)));
+    check('1분 내 연달아 시작 → 6번째부터 차단(동시 상한이 먼저)', results[5].blocked === true && results[5].reason === '동시 업로드 5개 초과', JSON.stringify(results[5]));
+    check('통과한 세션 = 5개', results.filter(r => !r.blocked).length === 5, String(results.filter(r => !r.blocked).length));
+    // 시간이 1분 넘게 흐르면 "최근 1분 내 시작" 카운트는 0 이 되지만, 세션은 아직 활성(1시간 미만)이므로
+    // 여전히 동시 상한이 적용된다 — 세션 시작 빈도만으로는 차단이 풀리지 않는다.
+    t += 61000;
+    const r = checkChunkRateLimit(ip, sess(ip, 99));
+    check('1분 경과 후에도 활성 세션 5개 → 새 세션 차단(동시 상한)', r.blocked === true && r.reason === '동시 업로드 5개 초과', JSON.stringify(r));
+    // 1시간 무활동으로 세션이 정리되면 그제서야 새 세션을 시작할 수 있다
+    t += 3600000;
+    const r2 = checkChunkRateLimit(ip, sess(ip, 100));
+    check('1시간 경과로 세션 정리 → 새 세션 통과', r2.blocked === false, JSON.stringify(r2));
+  } finally { Date.now = realNow; }
+}
+{
+  // 동시 상한 상수 확인 (1분 빈도 분기는 동시 상한에 가려 도달 불가라 제거됨)
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../rate-limiter.js', import.meta.url), 'utf8');
+  check('동시 상한 상수 = 5', src.includes('CHUNK_MAX_CONCURRENT_SESSIONS = 5'));
+  check('죽은 1분 빈도 분기 제거됨', !src.includes('CHUNK_MAX_NEW_SESSIONS_PER_MINUTE'));
+}
+
+console.log('\n[C19] checkChunkRateLimit — 기존 세션은 lastSeen 갱신으로 유지, 무활동 세션만 정리');
+{
+  const ip = '10.19.1.1';
+  const realNow = Date.now;
+  let t = 1700000000000;
+  Date.now = () => t;
+  try {
+    check('세션 A 시작', checkChunkRateLimit(ip, sess(ip, 'A')).blocked === false);
+    // 30분 뒤 A 의 청크 도착 → lastSeen 갱신
+    t += 30 * 60000;
+    check('30분 후 A 청크 → 통과(기존 세션)', checkChunkRateLimit(ip, sess(ip, 'A')).blocked === false);
+    // 31분 뒤 (A 시작 후 61분, A lastSeen 후 31분) 세션 B 시작
+    t += 31 * 60000;
+    check('세션 B 시작 → 통과', checkChunkRateLimit(ip, sess(ip, 'B')).blocked === false);
+    // A 는 마지막 활동 후 31분 밖에 안 지났으므로 살아 있다 → 여전히 기존 세션으로 통과
+    check('A 는 lastSeen 갱신 덕에 유지(새 세션 취급 안 함)', checkChunkRateLimit(ip, sess(ip, 'A')).blocked === false);
+  } finally { Date.now = realNow; }
+}
+
+console.log('\n[C20] cleanupOldData — 1시간 무활동 청크 세션 정리');
+{
+  const ip = '10.20.1.1';
+  const realNow = Date.now;
+  let t = 1700000000000;
+  Date.now = () => t;
+  try {
+    check('세션 A, B 시작', checkChunkRateLimit(ip, sess(ip, 'A')).blocked === false
+      && checkChunkRateLimit(ip, sess(ip, 'B')).blocked === false);
+    t += 30 * 60000;
+    check('A 만 30분 시점에 활동', checkChunkRateLimit(ip, sess(ip, 'A')).blocked === false);
+    // A 시작 후 61분 — B 는 마지막 활동 후 61분(무활동), A 는 31분
+    t += 31 * 60000;
+    const logs = [];
+    const realLog = console.log;
+    console.log = (...a) => logs.push(a.join(' '));
+    try { cleanupOldData(); } finally { console.log = realLog; }
+    check('정리 로그에 청크 세션 정리 문구', logs.some(l => l.includes('청크 세션 정리 완료')), JSON.stringify(logs));
+    check('무활동 세션 1개(B) 제거', logs.some(l => l.includes('제거: 1개')), JSON.stringify(logs));
+    check('기존 [Cleanup] 로그 형식 유지', logs.some(l => l.startsWith('[Cleanup] 레이트 리미팅 데이터 정리 완료')), JSON.stringify(logs));
+    // B 는 정리되어 "새 세션"으로 다시 취급 → 통과하며 재등록, A 는 기존 세션으로 통과
+    check('정리된 B 는 새 세션으로 재등록 → 통과', checkChunkRateLimit(ip, sess(ip, 'B')).blocked === false);
+    check('활성 A 는 기존 세션으로 통과', checkChunkRateLimit(ip, sess(ip, 'A')).blocked === false);
+  } finally { Date.now = realNow; }
+}
+
+console.log('\n[C21] checkChunkRateLimit — 단일 업로드 리밋으로 차단된 IP(blockedIPs)는 청크에도 동일 적용');
+{
+  const ip = '10.21.1.1';
+  // 기존 checkRateLimit 로 1분 내 21회 → 5분 차단 등록
+  let single;
+  for (let i = 0; i < 21; i++) single = checkRateLimit(ip);
+  check('기존 checkRateLimit 으로 IP 차단됨', single.blocked === true && single.reason.includes('1분 내 20개 초과'), JSON.stringify(single));
+  const r = checkChunkRateLimit(ip, 'bbbbbbbb-2222');
+  check('차단된 IP 의 청크 → 차단', r.blocked === true, JSON.stringify(r));
+  check('차단 사유는 blockedIPs 의 사유 그대로', r.reason === '1분 내 20개 초과 업로드', r.reason);
+  check('remainingTime 은 IP 차단 잔여시간(세션 리밋의 60 이 아님)', r.remainingTime > 60, String(r.remainingTime));
+}
+{
+  // 반대로: 청크 세션 리밋 위반은 blockedIPs 에 넣지 않는다 → 단일 업로드는 영향 없음
+  const ip = '10.21.2.2';
+  for (let n = 1; n <= 6; n++) checkChunkRateLimit(ip, sess(ip, n)); // 6번째에서 세션 리밋 위반
+  const single = checkRateLimit(ip);
+  check('세션 리밋 위반만으로는 단일 업로드가 차단되지 않음', single.blocked === false, JSON.stringify(single));
+  const other = checkChunkRateLimit('10.21.3.3', 'cccccccc-3333');
+  check('다른 IP 는 영향 없음', other.blocked === false, JSON.stringify(other));
+}
+
+console.log('\n[C22] _worker.js /upload/chunk 라우트 — 청크 세션 리밋 배선 (소스 검사)');
+{
+  // _worker.js 는 media-container.js 를 거쳐 cloudflare: 스킴 import 를 하므로 Node 에서 직접 로드할 수 없다.
+  // (기존 C12 와 같은 방식) 라우트 소스를 읽어 배선 순서와 응답 형태를 검증한다.
+  // 실제 워커 라우팅 동작은 부모의 E2E 에서 검증한다.
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../_worker.js', import.meta.url), 'utf8');
+  check('import 에 checkChunkRateLimit 포함', /import\s*\{[^}]*checkChunkRateLimit[^}]*\}\s*from\s*'\.\/rate-limiter\.js'/.test(src));
+  const routeStart = src.indexOf("path === '/upload/chunk'");
+  const routeEnd = src.indexOf("path === '/api'", routeStart);
+  check('/upload/chunk 라우트 존재', routeStart !== -1 && routeEnd > routeStart);
+  const route = src.slice(routeStart, routeEnd);
+  check('청크 라우트가 checkChunkRateLimit 호출', route.includes('checkChunkRateLimit(clientIP, uploadId)'));
+  check('리밋 검사가 handleChunkUpload 보다 먼저', route.indexOf('checkChunkRateLimit(') < route.indexOf('handleChunkUpload(request, env)'));
+  check('clientIP 추출 = handlePostUpload 와 동일한 헤더 순서', route.includes("request.headers.get('CF-Connecting-IP')") && route.includes("request.headers.get('X-Forwarded-For')") && route.includes("request.headers.get('X-Real-IP')"));
+  check('uploadId 는 X-Upload-Id 헤더에서 추출', route.includes("request.headers.get('X-Upload-Id')"));
+  check('X-Upload-Id 없음 → 400 (리밋 검사 전)', route.indexOf('if (!uploadId)') < route.indexOf('checkChunkRateLimit(') && /if \(!uploadId\)[\s\S]*?status:\s*400/.test(route));
+  check('차단 시 429', /chunkRateLimitResult\.blocked[\s\S]*?status:\s*429/.test(route));
+  check('차단 응답에 rateLimited:true 포함', /chunkRateLimitResult\.blocked[\s\S]*?rateLimited:\s*true/.test(route));
+  check('차단 응답에 remainingTime 포함', /chunkRateLimitResult\.blocked[\s\S]*?remainingTime:\s*chunkRateLimitResult\.remainingTime/.test(route));
+  check('차단 에러 메시지 = 기존 429 형태(보안상 업로드가 제한되었습니다. ...)', route.includes('보안상 업로드가 제한되었습니다. ${chunkRateLimitResult.reason}. ${chunkRateLimitResult.remainingTime}초 후 다시 시도하세요.'));
+  check('청크 라우트는 단일 업로드용 checkRateLimit 을 호출하지 않음(요청 수 리밋 우회 목적)', !route.includes('checkRateLimit('));
+  // 기존 단일 업로드 리밋(checkRateLimit)은 그대로 남아 있다
+  check('기존 checkRateLimit 호출 유지(/upload, /api/upload)', (src.match(/checkRateLimit\(clientIP\)/g) || []).length === 1);
+}
 console.log(`\n===== ${passed} passed, ${failed} failed =====`);
 process.exit(failed?1:0);

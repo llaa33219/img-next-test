@@ -2,7 +2,7 @@
 // Cloudflare Workers 메인 진입점
 // ==============================
 
-import { checkRateLimit, cleanupOldData } from './rate-limiter.js';
+import { checkRateLimit, checkChunkRateLimit, cleanupOldData } from './rate-limiter.js';
 import { handleUpload, handleChunkUpload } from './upload-handler.js';
 import { addCorsHeaders } from './utils.js';
 import { renderHTML, renderApiDocs, renderMediaTag } from './html-templates.js';
@@ -64,6 +64,35 @@ async function handleRequest(request, env, ctx) {
 
     // 2-1) [POST] /upload/chunk => 대용량 청크 업로드 (50MB 단위 분할, 마지막 청크에서 조립)
     else if (request.method === 'POST' && path === '/upload/chunk') {
+      // 청크 라우트도 레이트 리밋 적용 — 청크는 세션(uploadId) 단위로 제한한다 (요청 수 기반 단일 리밋은 10GB=205청크를 막으므로 사용하지 않음)
+      const clientIP = request.headers.get('CF-Connecting-IP') || 
+                      request.headers.get('X-Forwarded-For') || 
+                      request.headers.get('X-Real-IP') || 
+                      'unknown';
+      // 리밋 검사 전에 세션 식별자가 필요하므로 헤더가 없으면 여기서 거부한다
+      const uploadId = request.headers.get('X-Upload-Id');
+      if (!uploadId) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: '청크 헤더가 올바르지 않습니다. (X-Upload-Id / X-Chunk-Index / X-Chunk-Total)'
+        }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      const chunkRateLimitResult = checkChunkRateLimit(clientIP, uploadId);
+      if (chunkRateLimitResult.blocked) {
+        console.log(`[Rate Limit] 청크 IP ${clientIP} 차단됨: ${chunkRateLimitResult.reason}`);
+        return new Response(JSON.stringify({
+          success: false,
+          error: `보안상 업로드가 제한되었습니다. ${chunkRateLimitResult.reason}. ${chunkRateLimitResult.remainingTime}초 후 다시 시도하세요.`,
+          rateLimited: true,
+          remainingTime: chunkRateLimitResult.remainingTime
+        }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
       return await handleChunkUpload(request, env);
     }
 

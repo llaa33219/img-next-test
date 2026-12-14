@@ -43,7 +43,8 @@ export class MediaConverter extends DurableObject {
     if (!container.running) {
       container.start({
         image: container.images.base,
-        instance: 'standard-2',
+        // 대용량(최대 10GB) 변환용 최대 인스턴스: 4 vCPU / 12GiB / 20GB 디스크(계정 최대 디스크)
+        instance: 'standard-4',
         enableInternet: false
       });
     }

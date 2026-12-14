@@ -7,7 +7,7 @@
 // 의존성 0: node:http + node:child_process + node:fs + magick(ImageMagick) + ffmpeg/ffprobe
 //
 // POST /convert  multipart/form-data
-//   file        : 변환할 파일 (최대 2GB)
+//   file        : 변환할 파일 (최대 10GB)
 //   mode        : 'censor-image' | 'censor-video'
 //   targetBytes : 숫자 문자열 (선택) - 파트당 최대 바이트
 //   maxSeconds  : 숫자 문자열 (선택) - 영상 파트당 최대 길이(초)
@@ -36,15 +36,15 @@ const MAX_IMAGE_TARGET_LIMIT = 4 * 1024 * 1024; // 모델 하드 한도 (이미�
 const MAX_VIDEO_TARGET_LIMIT = 16 * 1024 * 1024; // 모델 하드 한도 (영상 16MiB)
 
 // 요청 상한
-const MAX_FILE_BYTES = 2147483648; // 파일 파트 최대 2GB
-const MAX_REQUEST_BYTES = MAX_FILE_BYTES + 1024 * 1024; // multipart 오버헤드 여유 (2GB + 1MB)
+const MAX_FILE_BYTES = 10737418240; // 파일 파트 최대 10GB
+const MAX_REQUEST_BYTES = MAX_FILE_BYTES + 1024 * 1024; // multipart 오버헤드 여유 (10GB + 1MB)
 const MAX_FIELD_BYTES = 1024; // mode/targetBytes/maxSeconds 같은 짧은 필드
 const MAX_PARTS = 16; // file 1개 + 필드 몇 개 이상은 비정상
 const MAX_HEADER_BYTES = 16 * 1024; // 파트 헤더 블록 상한
 
 // 자식 프로세스 제한
-const CONVERT_TIMEOUT_MS = 600_000; // 변환 600초
-const PROBE_TIMEOUT_MS = 60_000; // probe 60초
+const CONVERT_TIMEOUT_MS = 3_600_000; // 변환 1시간 (10GB급 대용량 변환 여유)
+const PROBE_TIMEOUT_MS = 300_000; // probe 5분 (대용량 분석 여유)
 const MAX_CAPTURE_BYTES = 1024 * 1024; // stderr/stdout 캡처 상한
 
 // 모델이 받을 수 있는 결과물 포맷
@@ -337,7 +337,7 @@ async function parseMultipart(req, dir, signal) {
     bodyBytes += chunk.length;
     if (part.isFile) {
       if (bodyBytes > MAX_FILE_BYTES) {
-        throw new HttpError(413, 'too_large', '파일이 너무 큽니다. 최대 2GB 까지 업로드할 수 있습니다.');
+        throw new HttpError(413, 'too_large', '파일이 너무 큽니다. 최대 10GB 까지 업로드할 수 있습니다.');
       }
       if (!bodyHandle) {
         const path = join(dir, 'input.bin');
@@ -764,7 +764,7 @@ async function handleConvert(req, res) {
   // 선검사: Content-Length 가 명시적으로 상한을 넘으면 본문을 읽기 전에 거부
   const declared = Number(req.headers['content-length']);
   if (Number.isFinite(declared) && declared > MAX_REQUEST_BYTES) {
-    throw new HttpError(413, 'too_large', '요청이 너무 큽니다. 파일은 최대 2GB 까지 업로드할 수 있습니다.');
+    throw new HttpError(413, 'too_large', '요청이 너무 큽니다. 파일은 최대 10GB 까지 업로드할 수 있습니다.');
   }
   if (Number.isFinite(declared) && declared <= 0) {
     throw new HttpError(400, 'unsupported', '요청 본문이 없습니다.');

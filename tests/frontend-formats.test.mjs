@@ -53,7 +53,7 @@ console.log('\n[2] renderApiDocs');
   const docs = renderApiDocs('host');
   check("'모든 이미지 형식' 포함", docs.includes('모든 이미지 형식'));
   check("'모든 동영상 형식' 포함", docs.includes('모든 동영상 형식'));
-  check("'500MB' 포함", docs.includes('500MB'));
+  check("'파일당 최대 10GB' 포함", docs.includes('파일당 최대 10GB'));
   check("옛 한정 목록('이미지: JPEG, PNG, GIF, WEBP') 부재", !docs.includes('이미지: JPEG, PNG, GIF, WEBP'));
 }
 
@@ -72,7 +72,7 @@ console.log('\n[3] 소스 파일 검사');
   check("script.min.js: 업로드 ID 생성 'crypto.randomUUID' 존재", scriptMin.includes('crypto.randomUUID'));
   check("script.min.js: 파일 분할 'slice(' 존재", scriptMin.includes('slice('));
   check("script.min.js: 재시도 로직(MAX_RETRIES 또는 retries) 존재", /\b(MAX_RETRIES|retries)\b/.test(scriptMin));
-  check("script.min.js: 2GB 파일 크기 상한 검사 존재", /2147483648|2\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024/.test(scriptMin));
+  check("script.min.js: 10GB 파일 크기 상한 검사 존재", /10737418240|10\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024/.test(scriptMin));
   check("script.min.js: 커스텀 이름 사전 차단 문구('영문, 숫자, 기호만') 부재", !scriptMin.includes('영문, 숫자, 기호만'));
   check(
     "script.min.js: X-Custom-Name을 encodeURIComponent로 전송",
