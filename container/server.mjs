@@ -52,6 +52,8 @@ const VIDEO_MIME = 'video/mp4';
 
 // 도구 사용 가능 여부 (기동 시 점검)
 const TOOLS = { ffmpeg: false, magick: false };
+let toolsReady = false;
+let toolsCheckPromise = null;
 
 // ==============================
 // 공통 유틸
@@ -821,18 +823,22 @@ async function handleConvert(req, res) {
 // 기동 시 ffmpeg/ffprobe/magick 존재 확인. 없으면 경고만 출력하고 기동한다
 // (health 는 정상 응답, convert 는 500 internal)
 async function checkTools() {
-  const [ffmpegOk, ffprobeOk, magickOk] = await Promise.all([
-    hasBinary('ffmpeg'),
-    hasBinary('ffprobe'),
-    hasBinary('magick'),
-  ]);
-  TOOLS.ffmpeg = ffmpegOk && ffprobeOk;
-  TOOLS.magick = magickOk;
-  if (!TOOLS.ffmpeg) {
-    console.error('[경고] ffmpeg/ffprobe 를 찾을 수 없습니다. 영상 변환 요청은 500 으로 실패합니다.');
-  }
-  if (!TOOLS.magick) {
-    console.error('[경고] magick(ImageMagick) 을 찾을 수 없습니다. 이미지 변환 요청은 500 으로 실패합니다.');
+  try {
+    const [ffmpegOk, ffprobeOk, magickOk] = await Promise.all([
+      hasBinary('ffmpeg'),
+      hasBinary('ffprobe'),
+      hasBinary('magick'),
+    ]);
+    TOOLS.ffmpeg = ffmpegOk && ffprobeOk;
+    TOOLS.magick = magickOk;
+    if (!TOOLS.ffmpeg) {
+      console.error('[경고] ffmpeg/ffprobe 를 찾을 수 없습니다. 영상 변환 요청은 500 으로 실패합니다.');
+    }
+    if (!TOOLS.magick) {
+      console.error('[경고] magick(ImageMagick) 을 찾을 수 없습니다. 이미지 변환 요청은 500 으로 실패합니다.');
+    }
+  } finally {
+    toolsReady = true;
   }
 }
 
@@ -842,6 +848,10 @@ const server = createServer((req, res) => {
   if (path === '/health') {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       sendJson(res, 405, { success: false, error: 'GET 요청만 허용됩니다.', code: 'unsupported' });
+      return;
+    }
+    if (!toolsReady) {
+      sendJson(res, 503, { success: false, error: '서버가 준비 중입니다. 잠시 후 다시 시도해주세요.', code: 'not_ready' });
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': 2 });
@@ -877,7 +887,7 @@ const server = createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`[기동] 변환 서버가 ${HOST}:${PORT} 에서 대기 중입니다.`);
-  checkTools().catch((err) => console.error('[경고] 도구 점검 중 오류:', err?.message ?? err));
+  toolsCheckPromise = checkTools().catch((err) => console.error('[경고] 도구 점검 중 오류:', err?.message ?? err));
 });
 server.on('error', (err) => {
   console.error('[오류] 서버 기동 실패:', err);

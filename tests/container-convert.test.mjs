@@ -40,11 +40,14 @@ async function postConvert(fields, filePath, fileMime = 'application/octet-strea
 
 function waitHealth(timeoutMs = 20000) {
   const start = Date.now();
+  const statuses = [];
   return new Promise((resolve, reject) => {
     const tick = async () => {
       try {
         const r = await fetch(BASE + '/health');
-        if (r.ok) { await r.text(); resolve(); return; }
+        statuses.push(r.status);
+        await r.text();
+        if (r.ok) { resolve(statuses); return; }
       } catch { /* not yet */ }
       if (Date.now() - start > timeoutMs) { reject(new Error('server did not become healthy')); return; }
       setTimeout(tick, 150);
@@ -65,7 +68,7 @@ server.stderr.on('data', (d) => { serverLog += d.toString(); });
 
 let exitCode = 1;
 try {
-  await waitHealth();
+  const healthStatuses = await waitHealth();
 
   // ---- 테스트 미디어 생성 (mkdtemp 안) ----
   const png1 = join(work, 'one.png');
@@ -87,12 +90,23 @@ try {
   const junk = join(work, 'junk.png');
   await writeFile(junk, Buffer.from('this is definitely not a png file, just garbage bytes '.repeat(20)));
 
-  // [1] /health
-  console.log('\n[1] /health 200');
+  // [1] /health (기동 직후 200 또는 503 -> 준비 완료 후 200 + toolsReady 게이트 소스 확인)
+  console.log('\n[1] /health 준비 게이트 & 200');
   {
+    check('기동 직후 /health 는 200 또는 503 만 반환하고 결국 200',
+      healthStatuses.length > 0
+        && healthStatuses.every((s) => s === 200 || s === 503)
+        && healthStatuses[healthStatuses.length - 1] === 200,
+      JSON.stringify(healthStatuses));
     const r = await fetch(BASE + '/health');
-    check('status 200', r.status === 200, String(r.status));
+    check('도구 점검 완료 후 status 200', r.status === 200, String(r.status));
     await r.text();
+    const serverSrc = await readFile(SERVER, 'utf8');
+    const healthIdx = serverSrc.indexOf("path === '/health'");
+    const convertIdx = serverSrc.indexOf("path === '/convert'");
+    const healthBlock = healthIdx !== -1 && convertIdx !== -1 ? serverSrc.slice(healthIdx, convertIdx) : '';
+    check("'/health' 핸들러에 toolsReady 게이트 존재", /!\s*toolsReady/.test(healthBlock));
+    check("'/health' 핸들러에 'not_ready' 코드 존재", healthBlock.includes("'not_ready'") && healthBlock.includes('503'));
   }
 
   // [2] 1x1 PNG -> 변환 없이 원본
