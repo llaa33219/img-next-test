@@ -1,16 +1,17 @@
 // ==============================
 // 미디어 변환 서비스 (Cloudflare Containers용)
 // ==============================
-// 업로드된 이미지/영상을 검열 모델(clef-omni) 입력 규격으로 변환한다.
+// 업로드된 이미지/영상/오디오를 검열 모델(clef-omni) 입력 규격으로 변환한다.
 //  - 이미지: PNG/JPEG/WebP, 파트당 targetBytes(기본 3MiB) 이하, 16MP 이하, 파트 1개
 //  - 영상:  MP4(H.264/AAC), 파트당 targetBytes(기본 14MiB) 이하, maxSeconds(기본 50초) 이하
+//  - 오디오: MP3, 파트당 targetBytes(기본 7MiB) 이하, maxSeconds(기본 280초) 이하
 // 의존성 0: node:http + node:child_process + node:fs + magick(ImageMagick) + ffmpeg/ffprobe
 //
 // POST /convert  multipart/form-data
 //   file        : 변환할 파일 (최대 10GB)
-//   mode        : 'censor-image' | 'censor-video'
+//   mode        : 'censor-image' | 'censor-video' | 'censor-audio'
 //   targetBytes : 숫자 문자열 (선택) - 파트당 최대 바이트
-//   maxSeconds  : 숫자 문자열 (선택) - 영상 파트당 최대 길이(초)
+//   maxSeconds  : 숫자 문자열 (선택) - 영상/오디오 파트당 최대 길이(초)
 // GET  /health  -> 200
 
 import { createServer } from 'node:http';
@@ -25,15 +26,20 @@ const HOST = '0.0.0.0';
 
 const MODE_IMAGE = 'censor-image';
 const MODE_VIDEO = 'censor-video';
+const MODE_AUDIO = 'censor-audio';
 
-// clef-omni 제약(이미지 4MiB/16MP, 영상 16MiB/60초)보다 여유 있는 기본값
+// clef-omni 제약(이미지 4MiB/16MP, 영상 16MiB/60초, 오디오 8MiB/300초)보다 여유 있는 기본값
 const DEFAULT_IMAGE_TARGET_BYTES = 3 * 1024 * 1024; // 3MiB
 const DEFAULT_VIDEO_TARGET_BYTES = 14 * 1024 * 1024; // 14MiB
+const DEFAULT_AUDIO_TARGET_BYTES = 7 * 1024 * 1024; // 7MiB
+const DEFAULT_AUDIO_MAX_SECONDS = 280;
 const DEFAULT_MAX_SECONDS = 50;
 const MAX_IMAGE_PIXELS = 16_000_000; // 16MP
 const MAX_SECONDS_LIMIT = 60; // 모델 하드 한도 (clef-omni 영상 60초)
+const MAX_AUDIO_SECONDS_LIMIT = 300; // 모델 하드 한도 (clef-omni 오디오 300초)
 const MAX_IMAGE_TARGET_LIMIT = 4 * 1024 * 1024; // 모델 하드 한도 (이미지 4MiB)
 const MAX_VIDEO_TARGET_LIMIT = 16 * 1024 * 1024; // 모델 하드 한도 (영상 16MiB)
+const MAX_AUDIO_TARGET_LIMIT = 8 * 1024 * 1024; // 모델 하드 한도 (오디오 8MiB)
 
 // 요청 상한
 const MAX_FILE_BYTES = 10737418240; // 파일 파트 최대 10GB
@@ -49,6 +55,7 @@ const MAX_CAPTURE_BYTES = 1024 * 1024; // stderr/stdout 캡처 상한
 
 // 모델이 받을 수 있는 결과물 포맷
 const VIDEO_MIME = 'video/mp4';
+const AUDIO_MIME = 'audio/mpeg';
 
 // 도구 사용 가능 여부 (기동 시 점검)
 const TOOLS = { ffmpeg: false, magick: false };
@@ -750,6 +757,84 @@ async function convertVideo(inputPath, inputSize, targetBytes, maxSeconds, signa
 }
 
 // ==============================
+// 오디오 변환 (censor-audio)
+// ==============================
+
+/**
+ * censor-audio 메인. 파트 N개.
+ * @returns {Promise<{kind:'audio', mimeType, duration, width:null, height:null, parts: object[]}>}
+ */
+async function convertAudio(inputPath, inputSize, targetBytes, maxSeconds, signal, workDir) {
+  // 1) ffprobe 로 오디오 스트림 존재 / 코덱 / 컨테이너 확인 (클라이언트가 보낸 MIME 은 신뢰하지 않는다)
+  const info = await ffprobeJson(inputPath, { signal });
+  if (!info) {
+    throw new HttpError(400, 'decode_failed', '오디오를 해석할 수 없습니다. 올바른 오디오 파일인지 확인해 주세요.');
+  }
+  const { audio } = classifyStreams(info);
+  if (audio.length === 0) {
+    throw new HttpError(400, 'decode_failed', '오디오 스트림을 찾을 수 없습니다. 올바른 오디오 파일인지 확인해 주세요.');
+  }
+  const duration = probeDurationSeconds(info);
+
+  // 2) mp3 + 용량/길이 이내면 원본 그대로 파트 1개 (커버아트 등 attached_pic 은 영상 스트림에서 제외된다)
+  const passthrough = audio.length === 1
+    && audio[0].codec_name === 'mp3'
+    && info.format?.format_name === 'mp3'
+    && inputSize <= targetBytes
+    && duration !== null
+    && duration <= maxSeconds;
+  if (passthrough) {
+    const part = await makePart(join(workDir, 'input.bin'), AUDIO_MIME, round3(duration));
+    return { kind: 'audio', mimeType: AUDIO_MIME, duration: round3(duration), width: null, height: null, parts: [part] };
+  }
+
+  // 3) MP3 변환 + 세그먼트
+  //    128kbps 면 280초 ~= 4.5MB 로 targetBytes(기본 7MiB) 이내. 세그먼트는 오디오 프레임 경계라 오차가 작다
+  //    MP3 프레임 경계(약 26ms) 오차를 감안해 maxSeconds 보다 2초 짧게 분할한다(짧은 maxSeconds 에서도 최소 1초 보장).
+  if (!TOOLS.ffmpeg) throw new HttpError(500, 'internal', '서버에 오디오 변환 도구가 없어 처리할 수 없습니다.');
+  const segTime = Math.max(1, maxSeconds - 2);
+  const outPattern = join(workDir, 'out%03d.mp3');
+  const r = await run('ffmpeg', [
+    '-nostdin', '-v', 'error', '-y',
+    '-i', inputPath,
+    '-map', '0:a:0',
+    '-c:a', 'libmp3lame',
+    '-b:a', '128k',
+    '-ac', '2',
+    '-ar', '44100',
+    '-f', 'segment',
+    '-segment_time', String(segTime),
+    '-reset_timestamps', '1',
+    outPattern,
+  ], { timeoutMs: CONVERT_TIMEOUT_MS, signal, cwd: workDir });
+  if (r.timedOut) throw new HttpError(500, 'internal', '오디오 변환 시간이 초과되었습니다.');
+  if (signal?.aborted) throw abortErr();
+  if (r.code !== 0) {
+    throw new HttpError(400, 'decode_failed', '오디오를 변환할 수 없습니다. 올바른 오디오 파일인지 확인해 주세요.');
+  }
+
+  // 4) 각 파트를 ffprobe 로 실측: duration <= maxSeconds, bytes <= targetBytes
+  const names = (await readdir(workDir)).filter((n) => /^out\d{3}\.mp3$/.test(n)).sort();
+  if (names.length === 0) {
+    throw new HttpError(400, 'decode_failed', '오디오에서 변환 가능한 구간을 찾지 못했습니다.');
+  }
+  const parts = [];
+  let total = 0;
+  for (const name of names) {
+    const p = join(workDir, name);
+    const seg = await ffprobeJson(p, { signal });
+    const segDur = seg ? probeDurationSeconds(seg) : null;
+    const { size } = await stat(p);
+    if (!seg || segDur === null || segDur > maxSeconds || size > targetBytes) {
+      throw new HttpError(500, 'internal', '변환된 오디오 파트가 모델 입력 제한(길이/용량)을 초과해 처리할 수 없습니다.');
+    }
+    total += segDur;
+    parts.push(await makePart(p, AUDIO_MIME, round3(segDur)));
+  }
+  return { kind: 'audio', mimeType: AUDIO_MIME, duration: round3(total), width: null, height: null, parts };
+}
+
+// ==============================
 // HTTP 라우팅
 // ==============================
 
@@ -781,32 +866,39 @@ async function handleConvert(req, res) {
 
     const mode = fields.get('mode') ?? null;
     if (!mode) {
-      throw new HttpError(400, 'unsupported', 'mode 필드가 없습니다. censor-image 또는 censor-video 를 지정해 주세요.');
+      throw new HttpError(400, 'unsupported', 'mode 필드가 없습니다. censor-image, censor-video 또는 censor-audio 를 지정해 주세요.');
     }
-    if (mode !== MODE_IMAGE && mode !== MODE_VIDEO) {
-      throw new HttpError(400, 'unsupported', 'mode 값이 올바르지 않습니다. censor-image 또는 censor-video 만 가능합니다.');
+    if (mode !== MODE_IMAGE && mode !== MODE_VIDEO && mode !== MODE_AUDIO) {
+      throw new HttpError(400, 'unsupported', 'mode 값이 올바르지 않습니다. censor-image, censor-video 또는 censor-audio 만 가능합니다.');
     }
     if (!file) {
       throw new HttpError(400, 'unsupported', '변환할 파일(file) 필드가 없습니다.');
     }
 
     // 선택 필드: 숫자 문자열. 모델 하드 한도를 넘는 값은 한도로 잘라낸다
-    let targetBytes = mode === MODE_IMAGE ? DEFAULT_IMAGE_TARGET_BYTES : DEFAULT_VIDEO_TARGET_BYTES;
+    const isAudio = mode === MODE_AUDIO;
+    let targetBytes = mode === MODE_IMAGE
+      ? DEFAULT_IMAGE_TARGET_BYTES
+      : isAudio ? DEFAULT_AUDIO_TARGET_BYTES : DEFAULT_VIDEO_TARGET_BYTES;
     if (fields.has('targetBytes')) {
       const n = toInt(fields.get('targetBytes'));
       if (n === null || n < 1) throw new HttpError(400, 'unsupported', 'targetBytes 값이 올바르지 않습니다.');
-      targetBytes = Math.min(n, mode === MODE_IMAGE ? MAX_IMAGE_TARGET_LIMIT : MAX_VIDEO_TARGET_LIMIT);
+      targetBytes = Math.min(n, mode === MODE_IMAGE
+        ? MAX_IMAGE_TARGET_LIMIT
+        : isAudio ? MAX_AUDIO_TARGET_LIMIT : MAX_VIDEO_TARGET_LIMIT);
     }
-    let maxSeconds = DEFAULT_MAX_SECONDS;
+    let maxSeconds = isAudio ? DEFAULT_AUDIO_MAX_SECONDS : DEFAULT_MAX_SECONDS;
     if (fields.has('maxSeconds')) {
       const n = toInt(fields.get('maxSeconds'));
       if (n === null || n < 1) throw new HttpError(400, 'unsupported', 'maxSeconds 값이 올바르지 않습니다.');
-      maxSeconds = Math.min(n, MAX_SECONDS_LIMIT);
+      maxSeconds = Math.min(n, isAudio ? MAX_AUDIO_SECONDS_LIMIT : MAX_SECONDS_LIMIT);
     }
 
     const result = mode === MODE_IMAGE
       ? await convertImage(file.path, file.size, targetBytes, signal, dir)
-      : await convertVideo(file.path, file.size, targetBytes, maxSeconds, signal, dir);
+      : mode === MODE_AUDIO
+        ? await convertAudio(file.path, file.size, targetBytes, maxSeconds, signal, dir)
+        : await convertVideo(file.path, file.size, targetBytes, maxSeconds, signal, dir);
     sendJson(res, 200, { success: true, ...result });
   } finally {
     if (dir) {

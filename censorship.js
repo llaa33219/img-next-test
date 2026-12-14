@@ -10,15 +10,23 @@ const DECISION_THRESHOLD = 0.5;
 // clef-omni 미디어 제약 (모델 문서 기준)
 // images: 최대 4개, 개별 4MiB / 16MP, 합산 8MiB decoded
 // videos: 최대 2개, 개별 60초 / 16MiB, 오디오+비디오 합산 16MiB decoded
+// audio:  최대 4개, 개별 300초 / 8MiB, 오디오+비디오 합산 16MiB decoded
 const CLEF_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 const CLEF_VIDEO_MAX_BYTES = 16 * 1024 * 1024;
 const CLEF_VIDEO_MAX_SECONDS = 60;
+const CLEF_AUDIO_MAX_BYTES = 8 * 1024 * 1024;
+const CLEF_AUDIO_MAX_SECONDS = 300;
 // clef-omni는 요청당 최대 2개 영상만 받음 (문서: videos maxItems 2)
 const CLEF_MAX_VIDEOS = 2;
+// clef-omni는 요청당 최대 4개 오디오만 받음 (문서: audio maxItems 4)
+const CLEF_MAX_AUDIOS = 4;
 // 변환 컨테이너에 요청하는 출력 상한 — 모델 하드캡(4MiB/16MiB, 60초)보다 여유 있게
 const CONVERT_IMAGE_TARGET_BYTES = 3145728; // 3MiB
 const CONVERT_VIDEO_TARGET_BYTES = 14680064; // 14MiB
 const CONVERT_VIDEO_MAX_SECONDS = 50;
+// 오디오: 모델 하드캡(8MiB/300초)보다 여유 있게. 오디오+비디오 합산 16MiB 이내로 파트당 7MiB
+const CONVERT_AUDIO_TARGET_BYTES = 7340032; // 7MiB
+const CONVERT_AUDIO_MAX_SECONDS = 280;
 
 /**
  * 검열 카테고리 정의 - 기존 12개 카테고리를 clef-omni noul(yes/no) 질문으로 1:1 매핑
@@ -179,10 +187,68 @@ async function prepareMediaForClef(file, env, type) {
 }
 
 /**
+ * 오디오 파일을 컨테이너 변환 서비스를 거쳐 clef-omni 입력 규격(데이터 URL)으로 준비
+ * - MP3 변환/분할은 변환 컨테이너(container/server.mjs censor-audio)가 수행한다
+ * - 변환 결과는 Worker 쪽에서 모델 하드캡(오디오 8MiB / 300초)으로 재검증한다
+ *
+ * @param {File} file - 원본 파일
+ * @param {Object} env - 환경 변수 (env.MEDIA_CONVERTER 바인딩 필요)
+ * @returns {Object} - { ok:true, dataUrls:[string] } 또는 { ok:false, error }
+ */
+async function prepareAudioForClef(file, env) {
+  console.log(`오디오 크기: ${(file.size / (1024 * 1024)).toFixed(2)}MB`);
+
+  // 1) 컨테이너 변환 (MP3 변환 + 긴 오디오 분할)
+  let converted;
+  try {
+    converted = await convertForCensorship(file, env, {
+      mode: 'censor-audio',
+      targetBytes: CONVERT_AUDIO_TARGET_BYTES,
+      maxSeconds: CONVERT_AUDIO_MAX_SECONDS
+    });
+  } catch (error) {
+    console.log(`[미디어 변환] 오디오 변환 실패: ${error.message}`);
+    return { ok: false, error: error.message };
+  }
+
+  // 2) 파트별 모델 하드캡(300초 / 8MiB) 재검증. 초과 파트가 있으면 그대로 모델에 넘길 수 없으므로 안전하게 거부(fail-closed)
+  const tooLong = converted.parts.filter(p => typeof p.duration === 'number' && p.duration > CLEF_AUDIO_MAX_SECONDS);
+  if (tooLong.length > 0) {
+    console.log(`[오디오 검열 입력] ${tooLong.length}개 구간이 ${CLEF_AUDIO_MAX_SECONDS}초 초과 (최대 ${Math.max(...tooLong.map(p => p.duration)).toFixed(1)}초)`);
+    return {
+      ok: false,
+      error: `오디오 일부 구간이 검열 제한(${CLEF_AUDIO_MAX_SECONDS}초)을 초과하여 나눌 수 없습니다. 더 짧게 잘라서 다시 시도해주세요.`
+    };
+  }
+
+  const oversized = converted.parts.filter(p => decodedBase64Bytes(p.base64) > CLEF_AUDIO_MAX_BYTES);
+  if (oversized.length > 0) {
+    console.log(`[오디오 검열 입력] ${oversized.length}개 구간이 ${Math.round(CLEF_AUDIO_MAX_BYTES / 1024 / 1024)}MB 제한 초과`);
+    return {
+      ok: false,
+      error: `오디오를 자동 분할해도 일부 구간이 검열 용량 제한을 초과했습니다. 더 짧게 잘라서 다시 시도해주세요.`
+    };
+  }
+
+  // clef-omni 요청당 최대 4개 — 전체에 균등하게 배분해 선택 (앞부분 편향 방지)
+  const parts = converted.parts;
+  const selected = parts.length <= CLEF_MAX_AUDIOS
+    ? parts
+    : Array.from({ length: CLEF_MAX_AUDIOS }, (_, i) =>
+        parts[Math.round((i * (parts.length - 1)) / (CLEF_MAX_AUDIOS - 1))]);
+
+  if (selected.length !== parts.length) {
+    console.log(`[오디오 검열 입력] ${parts.length}개 중 ${CLEF_MAX_AUDIOS}개 균등 선택 (전체 구간 커버)`);
+  }
+
+  return { ok: true, dataUrls: selected.map(p => `data:${p.mimeType};base64,${p.base64}`) };
+}
+
+/**
  * clef-omni에 검열 질문을 던지고 카테고리별 판정 결과를 받는다
  * @param {Object} env - 환경 변수 (Workers AI 바인딩 env.AI 필요)
- * @param {string} mediaKind - 'image' 또는 'video'
- * @param {string[]} dataUrls - 미디어 데이터 URL 배열 (영상은 최대 2개)
+ * @param {string} mediaKind - 'image', 'video' 또는 'audio'
+ * @param {string[]} dataUrls - 미디어 데이터 URL 배열 (영상은 최대 2개, 오디오는 최대 4개)
  * @returns {Object} - { success, flagged: [{id,label,probability}], missing: [id], usage }
  */
 async function runClefCensorship(env, mediaKind, dataUrls) {
@@ -191,6 +257,7 @@ async function runClefCensorship(env, mediaKind, dataUrls) {
   }
 
   const isImage = mediaKind === 'image';
+  const isAudio = mediaKind === 'audio';
 
   // 카테고리별 noul 질문을 questions 스키마로 구성
   const questions = {};
@@ -209,9 +276,11 @@ async function runClefCensorship(env, mediaKind, dataUrls) {
     model: 'clef-omni',
     state: isImage
       ? 'Evaluate this image for inappropriate content across all categories. Judge the whole image, including any text, symbols, watermarks, or edited/obfuscated regions. Be strict.'
-      : 'Evaluate this video for inappropriate content across all categories. Judge the entire video including every frame, any briefly visible content, on-screen text, and the audio track. Be strict.',
+      : isAudio
+        ? 'Evaluate this audio for inappropriate content across all categories. Judge the entire audio including speech, lyrics, and background sounds. Be strict.'
+        : 'Evaluate this video for inappropriate content across all categories. Judge the entire video including every frame, any briefly visible content, on-screen text, and the audio track. Be strict.',
     questions,
-    ...(isImage ? { images: dataUrls } : { videos: dataUrls })
+    ...(isImage ? { images: dataUrls } : isAudio ? { audio: dataUrls } : { videos: dataUrls })
   };
 
   console.log(`[clef-omni 요청] ${mediaKind}, 질문 ${Object.keys(questions).length}개, 미디어 ${dataUrls.length}개, 총 ${dataUrls.reduce((n, u) => n + u.length, 0)}자`);
@@ -259,11 +328,11 @@ async function runClefCensorship(env, mediaKind, dataUrls) {
 }
 
 /**
- * 검열 결과에 대한 공통 판정 — 이미지/영상 공통
+ * 검열 결과에 대한 공통 판정 — 이미지/영상/오디오 공통
  * @param {Object} env - 환경 변수
  * @param {File} file - 검열할 파일
- * @param {'image'|'video'} type - 파일 타입
- * @param {string} label - 로그/메시지용 라벨 ('이미지' | '동영상')
+ * @param {'image'|'video'|'audio'} type - 파일 타입
+ * @param {string} label - 로그/메시지용 라벨 ('이미지' | '동영상' | '오디오')
  * @returns {Object} - { ok: true } 또는 { ok: false, response }
  */
 async function runCensorship(env, file, type, label) {
@@ -274,7 +343,9 @@ async function runCensorship(env, file, type, label) {
     };
   }
 
-  const media = await prepareMediaForClef(file, env, type);
+  const media = type === 'audio'
+    ? await prepareAudioForClef(file, env)
+    : await prepareMediaForClef(file, env, type);
   if (!media.ok) {
     console.log(`[${label} 검열 완료] 지원하지 않는 입력 - 업로드 거부: ${media.error}`);
     return { ok: false, response: jsonResponse({ success: false, error: media.error }, 400) };
@@ -346,6 +417,24 @@ export async function handleVideoCensorship(file, env) {
     return {
       ok: false,
       response: jsonResponse({ success: false, error: `동영상 검열 중 오류 발생: ${e.message}` }, 500)
+    };
+  }
+}
+
+/**
+ * 오디오 검열 - Workers AI clef-omni
+ * @param {File} file - 검열할 오디오 파일
+ * @param {Object} env - 환경 변수 (env.AI 바인딩 필요)
+ * @returns {Object} - 검열 결과
+ */
+export async function handleAudioCensorship(file, env) {
+  try {
+    return await runCensorship(env, file, 'audio', '오디오');
+  } catch (e) {
+    console.log('handleAudioCensorship 오류:', e);
+    return {
+      ok: false,
+      response: jsonResponse({ success: false, error: `오디오 검열 중 오류 발생: ${e.message}` }, 500)
     };
   }
 }

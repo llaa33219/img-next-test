@@ -296,6 +296,95 @@ try {
     check('파트 합산 <= 302초', sum <= 302, String(sum));
   }
 
+  // [12] 300초 오디오(wav) -> censor-audio -> MP3 분할 파트 >= 2, 각 <= 280초·<= 7MiB
+  console.log('\n[12] 300초 오디오(wav) -> MP3 분할 변환');
+  {
+    const wav300 = join(work, 'long300.wav');
+    ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=300', '-c:a', 'pcm_s16le', wav300]);
+    const r = await postConvert({ mode: 'censor-audio' }, wav300, 'audio/wav');
+    check('status 200', r.status === 200, r.status + ' ' + r.text.slice(0, 300));
+    check('success=true', r.json?.success === true);
+    check("kind='audio'", r.json?.kind === 'audio', String(r.json?.kind));
+    check('mimeType audio/mpeg', r.json?.mimeType === 'audio/mpeg', String(r.json?.mimeType));
+    check('width/height null', r.json?.width === null && r.json?.height === null, `${r.json?.width}x${r.json?.height}`);
+    const parts = r.json?.parts ?? [];
+    check('parts >= 2', parts.length >= 2, String(parts.length));
+    let allDurOk = true, allBytes = true, allMp3 = true, allMime = true, allDur = true, allBytesField = true;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      const out = join(work, `part12-${i}.mp3`);
+      await writeFile(out, Buffer.from(p.base64, 'base64'));
+      const info = probe(out);
+      const dur = Number(info.format.duration);
+      const a = info.streams.find((s) => s.codec_type === 'audio');
+      const size = (await readFile(out)).length;
+      console.log(`        part${i}: dur=${dur} bytes=${size} codec=${a?.codec_name} ${a?.sample_rate}Hz ${a?.channels}ch`);
+      if (!(dur <= 280)) allDurOk = false;
+      if (!(size <= 7 * 1024 * 1024)) allBytes = false;
+      if (a?.codec_name !== 'mp3' || info.format.format_name !== 'mp3') allMp3 = false;
+      if (p.mimeType !== 'audio/mpeg') allMime = false;
+      if (p.duration === null || Math.abs(p.duration - dur) > 0.05) allDur = false;
+      if (p.bytes !== size) allBytesField = false;
+    }
+    check('각 파트 duration <= 280', allDurOk);
+    check('각 파트 bytes <= 7MiB', allBytes);
+    check('각 파트 MP3 코덱+컨테이너', allMp3);
+    check('파트 mimeType audio/mpeg', allMime);
+    check('응답 duration 이 ffprobe 실측과 일치', allDur);
+    check('응답 bytes 가 실제 크기와 일치', allBytesField);
+    const sum = parts.reduce((acc, p) => acc + p.duration, 0);
+    check('파트 합산 ~= 300초', sum >= 298 && sum <= 302, String(sum));
+    check('응답 duration 이 파트 합과 일치', Math.abs(r.json.duration - sum) < 0.01, `${r.json.duration} vs ${sum}`);
+  }
+
+  // [13] 짧은 mp3(5초) -> 변환 없이 원본 그대로
+  console.log('\n[13] 5초 mp3 -> 원본 그대로');
+  {
+    const mp3short = join(work, 'short5.mp3');
+    ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=5', '-c:a', 'libmp3lame', '-b:a', '128k', mp3short]);
+    const r = await postConvert({ mode: 'censor-audio' }, mp3short, 'audio/mpeg');
+    check('status 200', r.status === 200, r.status + ' ' + r.text.slice(0, 300));
+    check('success=true', r.json?.success === true);
+    check("kind='audio'", r.json?.kind === 'audio');
+    check('parts 1개', r.json?.parts?.length === 1, String(r.json?.parts?.length));
+    check('mimeType audio/mpeg', r.json?.mimeType === 'audio/mpeg');
+    check('width/height null', r.json?.width === null && r.json?.height === null);
+    const orig = await readFile(mp3short);
+    check('원본 바이트와 동일', Buffer.from(r.json.parts[0].base64, 'base64').equals(orig));
+    check('bytes = 원본 크기', r.json?.parts?.[0]?.bytes === orig.length, String(r.json?.parts?.[0]?.bytes));
+    check('duration ~= 5초', r.json?.duration > 4.9 && r.json?.duration < 5.1, String(r.json?.duration));
+  }
+
+  // [14] 오디오가 없는 파일(무음 영상 / 이미지 / 쓰레기 바이트) -> 400 decode_failed
+  console.log('\n[14] 오디오 없는 파일 -> 400 decode_failed');
+  {
+    const silent = join(work, 'silent.mp4');
+    ffmpeg(['-f', 'lavfi', '-i', 'testsrc=duration=2:size=64x64:rate=5', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', silent]);
+    for (const [label, f, mime] of [['무음 영상', silent, 'video/mp4'], ['이미지', png1, 'image/png'], ['쓰레기 바이트', junk, 'application/octet-stream']]) {
+      const r = await postConvert({ mode: 'censor-audio' }, f, mime);
+      check(`${label} -> status 400`, r.status === 400, String(r.status));
+      check(`${label} -> success=false`, r.json?.success === false);
+      check(`${label} -> code='decode_failed'`, r.json?.code === 'decode_failed', String(r.json?.code));
+    }
+  }
+
+  // [15] 비MP3 포맷(ogg) -> MP3 변환 + 회귀(오디오만 있는 파일의 censor-video 는 여전히 audio_unsupported)
+  console.log('\n[15] ogg -> MP3 변환');
+  {
+    const ogg = join(work, 'clip.ogg');
+    ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', '-c:a', 'libvorbis', ogg]);
+    const r = await postConvert({ mode: 'censor-audio' }, ogg, 'audio/ogg');
+    check('status 200', r.status === 200, r.status + ' ' + r.text.slice(0, 300));
+    check('parts 1개', r.json?.parts?.length === 1, String(r.json?.parts?.length));
+    check('mimeType audio/mpeg', r.json?.parts?.[0]?.mimeType === 'audio/mpeg');
+    const out = join(work, 'part15.mp3');
+    await writeFile(out, Buffer.from(r.json.parts[0].base64, 'base64'));
+    const info = probe(out);
+    check('컨테이너 mp3', info.format.format_name === 'mp3', info.format.format_name);
+    check('코덱 mp3', info.streams.find((s) => s.codec_type === 'audio')?.codec_name === 'mp3');
+    const rv = await postConvert({ mode: 'censor-video' }, ogg, 'audio/ogg');
+    check("회귀: ogg 를 censor-video 로 보내면 여전히 audio_unsupported", rv.status === 400 && rv.json?.code === 'audio_unsupported', `${rv.status} ${rv.json?.code}`);
+  }
   exitCode = failed ? 1 : 0;
 } catch (err) {
   failed++;

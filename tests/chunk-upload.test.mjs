@@ -204,15 +204,17 @@ function mockConverter({ failFor, workersFormData } = {}) {
           return Response.json({ success: false, error: `${fileName} 변환 실패`, code: 'convert_failed' }, { status: 400 });
         }
         const isImg = mode === 'censor-image';
-        const mimeType = isImg ? 'image/webp' : 'video/mp4';
-        const data = Buffer.from(isImg ? 'IMG' : 'VID').toString('base64');
+        const isAud = mode === 'censor-audio';
+        const mimeType = isImg ? 'image/webp' : isAud ? 'audio/mpeg' : 'video/mp4';
+        const data = Buffer.from(isImg ? 'IMG' : isAud ? 'AUD' : 'VID').toString('base64');
+        const duration = isImg ? 0 : 10;
         return Response.json({
           success: true,
-          kind: isImg ? 'image' : 'video',
+          kind: isImg ? 'image' : isAud ? 'audio' : 'video',
           mimeType,
-          duration: isImg ? 0 : 10,
-          width: 1, height: 1,
-          parts: [{ base64: data, mimeType, duration: isImg ? 0 : 10, bytes: 3 }]
+          duration,
+          width: isAud ? null : 1, height: isAud ? null : 1,
+          parts: [{ base64: data, mimeType, duration, bytes: 3 }]
         });
       }
     })
@@ -539,36 +541,58 @@ console.log('\n[C15] R2 일괄 delete 1000개 제한 — 2500청크(각 1바이�
   check('임시 청크 전부 정리됨(폴백 포함)', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
   check('최종 키 1개만 남음', env.__r2.store.size === 1, String(env.__r2.store.size));
 }
-console.log('\n[C6] 오디오 파일 → 400 + 임시 정리 + multipart abort');
+console.log('\n[C6] 음성 파일 청크 업로드 → censor-audio 검열 → R2 multipart complete 로 업로드 성공');
 {
   const env = makeEnv();
-  const parts = makeParts(2);
+  const parts = makeParts(3);
   const { last: r, body } = await uploadChunks(env, { parts, fileName: 'song.mp3', fileType: 'audio/mpeg' });
-  check('400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
-  check('오디오 안내 메시지', body.error === '오디오 파일은 지원하지 않습니다. 이미지 또는 영상 파일을 업로드해주세요.', body.error);
-  check('검열/변환 미호출', env.__ai.calls.run === 0 && env.__conv.calls.convert === 0);
-  check('임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
-  check('오디오 거부 → complete 미호출 + abort 1회 + 세션 소멸', env.__r2.mpuCalls.complete.length === 0 && env.__r2.mpuCalls.abort.length === 1 && env.__r2.mpus.size === 0, JSON.stringify(env.__r2.mpuCalls.abort));
-  check('오디오 거부 → R2 에 아무것도 남지 않음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
+  check('마지막 청크 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('codes 1개', body.codes?.length === 1, JSON.stringify(body.codes));
+  const stored = env.__r2.store.get(body.codes[0]);
+  check('R2 최종 키에 조립 바이트 무결성(3KB)', stored && stored.body.equals(concat(parts)), stored ? `${stored.size}B` : 'missing');
+  check('R2 contentType = 원본 MIME(audio/mpeg)', stored?.httpMetadata?.contentType === 'audio/mpeg', String(stored?.httpMetadata?.contentType));
+  check('검열 1회 + 컨테이너 1회(censor-audio)', env.__ai.calls.run === 1 && env.__conv.calls.convert === 1 && env.__conv.calls.modes[0]?.mode === 'censor-audio',
+    `${env.__ai.calls.run}/${env.__conv.calls.convert}/${env.__conv.calls.modes[0]?.mode}`);
+  check('컨테이너가 받은 바이트 = 순서대로 조립된 전체(3KB)', env.__conv.calls.fileBytes[0]?.equals(concat(parts)),
+    `${env.__conv.calls.fileBytes[0]?.length}B`);
+  // --- R2 multipart 흐름 (영상과 동일 경로) ---
+  const m = env.__r2.mpuCalls;
+  check('multipart: uploadPart 3회 partNumber [1,2,3]', JSON.stringify(m.uploadPart.map(p => p.partNumber)) === '[1,2,3]', JSON.stringify(m.uploadPart));
+  check('multipart: complete 1회 + abort 0회', m.complete.length === 1 && m.abort.length === 0, JSON.stringify([m.complete.length, m.abort.length]));
+  check('최종 키는 put 이 아닌 complete 로 생성', env.__r2.putKeys.has(body.codes[0]) === false, JSON.stringify([...env.__r2.putKeys]));
+  check('임시 청크 전부 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('최종 키 1개만 남음', env.__r2.store.size === 1, JSON.stringify([...env.__r2.store.keys()]));
 }
 {
-  // 기타 파일도 동일하게 거부 + 정리
+  // 음성 검열 실패(부적절) → 400 + 임시 정리 + multipart abort (영상과 동일한 경로)
+  const env = makeEnv({ answerFactory: oneBad });
+  const parts = makeParts(2);
+  const { last: r, body } = await uploadChunks(env, { parts, fileName: 'bad.mp3', fileType: 'audio/mpeg' });
+  check('음성 부적절 → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('음성 부적절 → 임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
+  check('음성 부적절 → complete 미호출 + abort 1회 + 세션 소멸', env.__r2.mpuCalls.complete.length === 0 && env.__r2.mpuCalls.abort.length === 1 && env.__r2.mpus.size === 0, JSON.stringify(env.__r2.mpuCalls.abort));
+  check('음성 부적절 → R2 에 아무것도 남지 않음', env.__r2.store.size === 0, JSON.stringify([...env.__r2.store.keys()]));
+}
+{
+  // 기타 파일은 여전히 거부 + 정리
   const env = makeEnv();
   const r = await handleChunkUpload(chunkRequest({
     uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8), fileName: 'doc.pdf', fileType: 'application/pdf', fileSize: 8
   }), env);
   const body = await r.json();
-  check('기타 파일 → 400 거부', r.status === 400 && body.error === '이미지 또는 영상 파일만 업로드할 수 있습니다.', JSON.stringify(body));
+  check('기타 파일 → 400 거부', r.status === 400 && body.error === '이미지, 영상 또는 음성 파일만 업로드할 수 있습니다.', JSON.stringify(body));
   check('기타 파일 → 임시 청크 정리됨', remainingChunks(env).length === 0, JSON.stringify(remainingChunks(env)));
 }
 {
-  // 확장자 폴백(MIME 비어 있어도 확장자로 mp3 판정) → 거부
+  // 확장자 폴백(MIME 비어 있어도 확장자로 음성 판정) → 허용, contentType 은 확장자 추론값
   const env = makeEnv();
   const r = await handleChunkUpload(chunkRequest({
     uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8), fileName: 'voice.mp3', fileType: 'application/octet-stream', fileSize: 8
   }), env);
   const body = await r.json();
-  check('octet-stream + .mp3 확장자 → 400 거부', r.status === 400 && body.error.includes('오디오'), JSON.stringify(body));
+  check('octet-stream + .mp3 확장자 → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('octet-stream + .mp3 → R2 contentType 확장자 추론값(audio/mpeg)', env.__r2.store.get(body.codes?.[0])?.httpMetadata?.contentType === 'audio/mpeg', String(env.__r2.store.get(body.codes?.[0])?.httpMetadata?.contentType));
+  check('octet-stream + .mp3 → censor-audio', env.__conv.calls.modes[0]?.mode === 'censor-audio', String(env.__conv.calls.modes[0]?.mode));
 }
 
 console.log('\n[C7] 청크 재전송(같은 index 덮어쓰기) → 파트가 덮어쓰여 성공');

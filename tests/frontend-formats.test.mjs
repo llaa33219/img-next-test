@@ -45,6 +45,18 @@ console.log('\n[1] renderMediaTag');
 
   const normalized = renderMediaTag('norm1', 'IMAGE/PNG; charset=x', 'example.com');
   check('contentType 대문자/파라미터 정규화 → <img', normalized.startsWith('<img ') && normalized.includes('https://example.com/norm1?raw=1'), normalized);
+
+  const mp3 = renderMediaTag('snd1', 'audio/mpeg', 'example.com');
+  check('audio/mpeg → <audio', mp3.startsWith('<audio ') && mp3.includes('src="https://example.com/snd1?raw=1"') && mp3.includes('controls'), mp3);
+
+  const wav = renderMediaTag('snd2', 'audio/wav', 'example.com');
+  check('audio/wav → <audio', wav.startsWith('<audio ') && wav.includes('https://example.com/snd2?raw=1'), wav);
+
+  const wma = renderMediaTag('snd3', 'audio/x-ms-wma', 'example.com');
+  check('audio/x-ms-wma(미지원) → media-fallback + download', wma.includes('media-fallback') && wma.includes('download') && !wma.includes('<audio'), wma);
+
+  const audioXss = renderMediaTag('<script>', 'audio/mpeg', 'example.com');
+  check('audio 태그도 XSS code 이스케이프 (&lt;script&gt;)', audioXss.includes('&lt;script&gt;') && !audioXss.includes('<script>'), audioXss);
 }
 
 // --- 2. renderApiDocs 테스트 ---
@@ -53,6 +65,7 @@ console.log('\n[2] renderApiDocs');
   const docs = renderApiDocs('host');
   check("'모든 이미지 형식' 포함", docs.includes('모든 이미지 형식'));
   check("'모든 동영상 형식' 포함", docs.includes('모든 동영상 형식'));
+  check("'모든 음성 형식' 포함", docs.includes('모든 음성 형식'));
   check("'파일당 최대 10GB' 포함", docs.includes('파일당 최대 10GB'));
   check("옛 한정 목록('이미지: JPEG, PNG, GIF, WEBP') 부재", !docs.includes('이미지: JPEG, PNG, GIF, WEBP'));
 }
@@ -74,12 +87,14 @@ console.log('\n[3] 소스 파일 검사');
   check("script.min.js: 재시도 로직(MAX_RETRIES 또는 retries) 존재", /\b(MAX_RETRIES|retries)\b/.test(scriptMin));
   check("script.min.js: 10GB 파일 크기 상한 검사 존재", /10737418240|10\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024/.test(scriptMin));
   check("script.min.js: 커스텀 이름 사전 차단 문구('영문, 숫자, 기호만') 부재", !scriptMin.includes('영문, 숫자, 기호만'));
-  // 진행 표시는 '검열 중(세부 내용)...' 형태로 통일 — '업로드 중(N/M 청크)' 은 실제로는 검열 준비 단계라 오해를 부른다
+  // 진행 표시: 실제 검열(분석) 단계만 '검열 중(세부 내용)...', 전송·저장 단계는 '업로드 중...' — 저장을 검열이라고 표시하면 오해를 부른다
   check("script.min.js: 청크 진행 문구 '업로드 중... (' 부재", !scriptMin.includes("업로드 중... ("));
   check("script.min.js: 구형 진행 문구 '검열 중...' 부재(세부 내용 괄호 필수)", !scriptMin.includes("검열 중..."));
-  check("script.min.js: 청크 전송 단계 '검열 중(파일 전송 N/M)...' 존재", scriptMin.includes("검열 중(파일 전송 ${index + 1}/${total})..."));
+  check("script.min.js: 청크 전송 단계 '업로드 중(파일 전송 N/M)...' 존재", scriptMin.includes("업로드 중(파일 전송 ${index + 1}/${total})..."));
+  check("script.min.js: 청크 전송 단계 옛 문구 '검열 중(파일 전송' 부재", !scriptMin.includes("검열 중(파일 전송"));
   check("script.min.js: 서버 검열 대기 '검열 중(콘텐츠 분석)...' 존재", scriptMin.includes("검열 중(콘텐츠 분석)..."));
-  check("script.min.js: R2 저장 단계 '검열 중(저장)...' 존재", scriptMin.includes("검열 중(저장)..."));
+  check("script.min.js: 저장 단계 '업로드 중...' 존재", scriptMin.includes("'업로드 중...'"));
+  check("script.min.js: 저장 단계 옛 문구 '검열 중(저장)' 부재", !scriptMin.includes("검열 중(저장)"));
   check(
     "script.min.js: X-Custom-Name을 encodeURIComponent로 전송",
     /headers\['X-Custom-Name'\]\s*=\s*encodeURIComponent\s*\(/.test(scriptMin) ||
@@ -90,6 +105,8 @@ console.log('\n[3] 소스 파일 검사');
   const indexHtml = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
   const acceptMatch = indexHtml.match(/accept="([^"]*)"/);
   check("index.html accept에 '.heic' 포함", Boolean(acceptMatch && acceptMatch[1].includes('.heic')), acceptMatch ? acceptMatch[1] : 'no accept');
+  check("index.html accept에 'audio/*' 포함", Boolean(acceptMatch && acceptMatch[1].split(',').includes('audio/*')), acceptMatch ? acceptMatch[1] : 'no accept');
+  check("index.html accept에 음성 확장자(.mp3/.wav/.flac/.m4a) 포함", Boolean(acceptMatch && ['.mp3', '.wav', '.flac', '.m4a'].every(ext => acceptMatch[1].split(',').includes(ext))), acceptMatch ? acceptMatch[1] : 'no accept');
 
   const workerJs = fs.readFileSync(path.join(rootDir, '_worker.js'), 'utf8');
   check('_worker.js에 "export { MediaConverter }" 존재', workerJs.includes('export { MediaConverter }'));

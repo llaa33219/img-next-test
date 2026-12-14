@@ -2,7 +2,7 @@
 // 업로드 처리 관리
 // ==============================
 
-import { handleImageCensorship, handleVideoCensorship } from './censorship.js';
+import { handleImageCensorship, handleVideoCensorship, handleAudioCensorship } from './censorship.js';
 import { generateUniqueCode } from './utils.js';
 
 // 확장자 → MIME 매핑 (브라우저가 MIME을 비워 보내거나 application/octet-stream으로 보낼 때의 폴백)
@@ -17,7 +17,9 @@ const VIDEO_EXTENSION_TYPES = {
   wmv: 'video/x-ms-wmv', ts: 'video/mp2t', mts: 'video/mp2t', m2ts: 'video/mp2t',
   '3gp': 'video/3gpp', '3g2': 'video/3gpp2', mpg: 'video/mpeg', mpeg: 'video/mpeg'
 };
-const AUDIO_EXTENSION_TYPES = ['mp3', 'wav', 'flac', 'm4a', 'aac', 'opus'];
+const AUDIO_EXTENSION_TYPES = ['mp3', 'wav', 'flac', 'm4a', 'aac', 'opus', 'ogg', 'oga', 'wma', 'amr', 'aiff', 'ape', 'alac'];
+// 확장자 폴백 시 브라우저가 재생하는 표준 MIME으로 매핑 (audio/m4a·audio/opus는 뷰어에서 폴백되므로)
+const AUDIO_EXTENSION_MIME = { m4a: 'audio/mp4', aac: 'audio/aac', opus: 'audio/ogg', oga: 'audio/ogg', mp3: 'audio/mpeg', aiff: 'audio/x-aiff' };
 const GENERIC_TYPES = ['', 'application/octet-stream'];
 
 // 파일 1개당 업로드 상한
@@ -52,7 +54,7 @@ function classifyUploadFile(file) {
   if (GENERIC_TYPES.includes(type)) {
     if (IMAGE_EXTENSION_TYPES[extension]) return { kind: 'image', contentType: IMAGE_EXTENSION_TYPES[extension] };
     if (VIDEO_EXTENSION_TYPES[extension]) return { kind: 'video', contentType: VIDEO_EXTENSION_TYPES[extension] };
-    if (AUDIO_EXTENSION_TYPES.includes(extension)) return { kind: 'audio', contentType: `audio/${extension}` };
+    if (AUDIO_EXTENSION_TYPES.includes(extension)) return { kind: 'audio', contentType: AUDIO_EXTENSION_MIME[extension] || `audio/${extension}` };
   }
 
   return { kind: 'unsupported', contentType: type };
@@ -89,13 +91,8 @@ export async function handleUpload(request, env) {
   const classified = new Map();
   for (const file of files) {
     const { kind, contentType } = classifyUploadFile(file);
-    if (kind === 'audio') {
-      return new Response(JSON.stringify({ success: false, error: '오디오 파일은 지원하지 않습니다. 이미지 또는 영상 파일을 업로드해주세요.' }), {
-        status: 400, headers: { 'Content-Type': 'application/json' }
-      });
-    }
     if (kind === 'unsupported') {
-      return new Response(JSON.stringify({ success: false, error: '이미지 또는 영상 파일만 업로드할 수 있습니다.' }), {
+      return new Response(JSON.stringify({ success: false, error: '이미지, 영상 또는 음성 파일만 업로드할 수 있습니다.' }), {
         status: 400, headers: { 'Content-Type': 'application/json' }
       });
     }
@@ -116,7 +113,9 @@ export async function handleUpload(request, env) {
       const { kind } = classified.get(file);
       const r = kind === 'image'
         ? await handleImageCensorship(file, env)
-        : await handleVideoCensorship(file, env);
+        : kind === 'audio'
+          ? await handleAudioCensorship(file, env)
+          : await handleVideoCensorship(file, env);
 
       if (!r.ok) {
         console.log(`[검열 실패] ${i + 1}번째 파일에서 검열 실패`);
@@ -555,15 +554,13 @@ export async function handleChunkUpload(request, env) {
     uploadedParts.push(JSON.parse(await partMeta.text()));
   }
 
-  // c) 분류: 오디오/기타 → 400 + 임시 정리
+  // c) 분류: 기타(이미지/영상/음성이 아닌 파일) → 400 + 임시 정리
   const { kind } = classifyUploadFile({ name: fileName, type: fileType });
-  if (kind === 'audio' || kind === 'unsupported') {
+  if (kind === 'unsupported') {
     await cleanupFailedChunkUpload(env, uploadId, total, mpu);
     return chunkJson({
       success: false,
-      error: kind === 'audio'
-        ? '오디오 파일은 지원하지 않습니다. 이미지 또는 영상 파일을 업로드해주세요.'
-        : '이미지 또는 영상 파일만 업로드할 수 있습니다.'
+      error: '이미지, 영상 또는 음성 파일만 업로드할 수 있습니다.'
     }, 400);
   }
 
@@ -574,7 +571,9 @@ export async function handleChunkUpload(request, env) {
   try {
     r = kind === 'image'
       ? await handleImageCensorship(file, env)
-      : await handleVideoCensorship(file, env);
+      : kind === 'audio'
+        ? await handleAudioCensorship(file, env)
+        : await handleVideoCensorship(file, env);
   } catch (e) {
     console.log(`[청크 업로드] 검열 중 오류:`, e);
     await cleanupFailedChunkUpload(env, uploadId, total, mpu);

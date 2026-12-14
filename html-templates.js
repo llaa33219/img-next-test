@@ -22,6 +22,18 @@ const DISPLAYABLE_VIDEO_TYPES = new Set([
   'video/ogg',
   'video/quicktime'
 ]);
+const DISPLAYABLE_AUDIO_TYPES = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/flac',
+  'audio/mp4',
+  'audio/aac',
+  'audio/webm',
+  'audio/opus'
+]);
 
 /**
  * 미디어 콘텐츠 타입에 따른 HTML 태그 렌더링
@@ -40,6 +52,9 @@ export function renderMediaTag(code, contentType, host) {
   }
   if (DISPLAYABLE_VIDEO_TYPES.has(type)) {
     return `<video src="https://${safeHost}/${safeCode}?raw=1" controls preload="auto"></video>\n`;
+  }
+  if (DISPLAYABLE_AUDIO_TYPES.has(type)) {
+    return `<audio src="https://${safeHost}/${safeCode}?raw=1" controls preload="auto"></audio>\n`;
   }
   return `<div class="media-fallback"><p>이 형식은 브라우저에서 바로 표시되지 않습니다.</p><a href="https://${safeHost}/${safeCode}?raw=1" download>원본 다운로드 (${escapeHtml(contentType || 'application/octet-stream')})</a></div>\n`;
 }
@@ -798,6 +813,7 @@ export function renderApiDocs(host) {
     <ul>
       <li>이미지: JPEG, PNG, GIF, WebP, AVIF, HEIC/HEIF, JPEG XL, TIFF, BMP, SVG 등 모든 이미지 형식</li>
       <li>동영상: MP4, WebM, MOV, AVI, MKV 등 모든 동영상 형식 (오디오 전용 파일 제외)</li>
+      <li>음성: MP3, WAV, FLAC, OGG, M4A 등 모든 음성 형식</li>
       <li>파일당 최대 10GB</li>
       <li>50MB 초과 파일은 자동으로 50MB 청크로 분할 업로드됩니다. (최대 10GB)</li>
     </ul>

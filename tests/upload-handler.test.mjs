@@ -1,4 +1,4 @@
-// 업로드 핸들러 테스트 — 모든 이미지/영상 형식 허용 + 확장자 폴백 + 오디오/기타 거부 + 10GB 상한
+// 업로드 핸들러 테스트 — 모든 이미지/영상/음성 형식 허용 + 확장자 폴백 + 기타 파일 거부 + 10GB 상한
 // env.IMAGES(R2) 메모리 목, env.AI 목, env.MEDIA_CONVERTER 목으로 handleUpload를 직접 호출한다.
 import { handleUpload } from '../upload-handler.js';
 
@@ -39,15 +39,17 @@ function mockConverter({ failFor } = {}) {
           return Response.json({ success: false, error: `${file.name} 변환 실패`, code: 'convert_failed' }, { status: 400 });
         }
         const isImg = mode === 'censor-image';
-        const mimeType = isImg ? 'image/webp' : 'video/mp4';
-        const data = Buffer.from(isImg ? 'IMG' : 'VID').toString('base64');
+        const isAud = mode === 'censor-audio';
+        const mimeType = isImg ? 'image/webp' : isAud ? 'audio/mpeg' : 'video/mp4';
+        const data = Buffer.from(isImg ? 'IMG' : isAud ? 'AUD' : 'VID').toString('base64');
+        const duration = isImg ? 0 : 10;
         return Response.json({
           success: true,
-          kind: isImg ? 'image' : 'video',
+          kind: isImg ? 'image' : isAud ? 'audio' : 'video',
           mimeType,
-          duration: isImg ? 0 : 10,
-          width: 1, height: 1,
-          parts: [{ base64: data, mimeType, duration: isImg ? 0 : 10, bytes: 3 }]
+          duration,
+          width: isAud ? null : 1, height: isAud ? null : 1,
+          parts: [{ base64: data, mimeType, duration, bytes: 3 }]
         });
       }
     })
@@ -98,8 +100,7 @@ function sizedFile(name, type, size) {
   Object.defineProperty(f, 'size', { value: size });
   return f;
 }
-const AUDIO_MSG = '오디오 파일은 지원하지 않습니다. 이미지 또는 영상 파일을 업로드해주세요.';
-const UNSUPPORTED_MSG = '이미지 또는 영상 파일만 업로드할 수 있습니다.';
+const UNSUPPORTED_MSG = '이미지, 영상 또는 음성 파일만 업로드할 수 있습니다.';
 
 console.log('\n[U1] 모든 이미지/영상 형식 허용 — HEIC/AVIF/JXL/MKV/AVI 업로드 성공');
 {
@@ -144,17 +145,59 @@ console.log('\n[U2] MIME 빈 파일 / application/octet-stream + 확장자 폴�
   }
 }
 
-console.log('\n[U3] 오디오(audio/* 또는 mp3/wav/flac/m4a/aac/opus 확장자) → 400 안내');
+console.log('\n[U3] 음성 파일(audio/* 또는 oga/wma/amr/aiff/ape/alac 포함 확장자 폴백) → 업로드 허용 + censor-audio 검열');
 {
-  for (const [name, type] of [['song.mp3', 'audio/mpeg'], ['song.wav', ''], ['song.flac', 'application/octet-stream'], ['voice.m4a', 'audio/mp4'], ['x.opus', ''], ['x.aac', '']]) {
+  // [파일명, 브라우저가 보낸 MIME, R2 에 저장되어야 할 contentType]
+  const cases = [
+    ['song.mp3', 'audio/mpeg', 'audio/mpeg'],
+    ['song.wav', '', 'audio/wav'],
+    ['song.flac', 'application/octet-stream', 'audio/flac'],
+    ['voice.m4a', 'audio/mp4', 'audio/mp4'],
+    ['x.opus', '', 'audio/ogg'],
+    ['x.aac', '', 'audio/aac'],
+    ['x.oga', '', 'audio/ogg'],
+    ['x.wma', '', 'audio/wma'],
+    ['x.amr', '', 'audio/amr'],
+    ['x.aiff', '', 'audio/x-aiff'],
+    ['x.ape', '', 'audio/ape'],
+    ['x.alac', '', 'audio/alac']
+  ];
+  for (const [name, type, wantContentType] of cases) {
     const env = makeEnv();
     const r = await handleUpload(request([small(name, type)]), env);
     const body = await r.json();
     const label = `${name} (${type || '빈 MIME'})`;
-    check(`${label} → 400 거부`, r.status === 400 && body.success === false, JSON.stringify(body));
-    check(`${label} → 오디오 안내 메시지`, body.error === AUDIO_MSG, body.error);
-    check(`${label} → 검열/변환/R2 미호출`, env.__ai.calls.run === 0 && env.__conv.calls.convert === 0 && env.__r2.store.size === 0);
+    check(`${label} → 200 success`, r.status === 200 && body.success === true && body.codes?.length === 1, JSON.stringify(body));
+    check(`${label} → 검열 1회 호출`, env.__ai.calls.run === 1, String(env.__ai.calls.run));
+    check(`${label} → 컨테이너 censor-audio`, env.__conv.calls.modes[0]?.mode === 'censor-audio', String(env.__conv.calls.modes[0]?.mode));
+    const stored = env.__r2.store.get(body.codes[0]);
+    check(`${label} → R2 contentType(${wantContentType})`, stored?.httpMetadata?.contentType === wantContentType, String(stored?.httpMetadata?.contentType));
+    check(`${label} → R2에 원본 바이트 그대로 저장(16B)`, stored?.size === 16 && stored?.sizeOpt === 16, `${stored?.size}/${stored?.sizeOpt}`);
   }
+}
+{
+  // .ogg 는 VIDEO_EXTENSION_TYPES 에 먼저 매칭되어 영상으로 분류된다 (ogg/oga 를 AUDIO 목록에 추가해도 도달하지 않음).
+  // 분류 우선순위를 바꾸면 기존 .ogg 영상 업로드 동작이 바뀌므로 여기서는 현재 동작을 고정만 한다.
+  const env = makeEnv();
+  const r = await handleUpload(request([small('x.ogg', '')]), env);
+  const body = await r.json();
+  check('.ogg(빈 MIME) → 현재는 video/ogg 로 분류(영상 경로, censor-video)', r.status === 200 && env.__r2.store.get(body.codes?.[0])?.httpMetadata?.contentType === 'video/ogg' && env.__conv.calls.modes[0]?.mode === 'censor-video', JSON.stringify([body, env.__conv.calls.modes[0]?.mode]));
+}
+{
+  // 음성 검열 실패(부적절) → 단일 파일 즉시 400 + R2 미저장 (이미지/영상과 동일한 경로)
+  const env = makeEnv({ answerFactory: oneBad });
+  const r = await handleUpload(request([small('bad.mp3', 'audio/mpeg')]), env);
+  const body = await r.json();
+  check('음성 부적절 → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('음성 부적절 → R2 미저장', env.__r2.store.size === 0, String(env.__r2.store.size));
+}
+{
+  // 음성 컨테이너 변환 실패 → 단일 파일 즉시 400
+  const env = makeEnv({ failFor: 'broken.ogg' });
+  const r = await handleUpload(request([small('broken.ogg', 'audio/ogg')]), env);
+  const body = await r.json();
+  check('음성 변환 실패 → 400 거부', r.status === 400 && body.success === false, JSON.stringify(body));
+  check('음성 변환 실패 → 사유 전달', body.error === '파일 검열 실패: broken.ogg 변환 실패', body.error);
 }
 
 console.log('\n[U4] 기타 파일(exe/pdf/확장자 없음) → 400 한국어 안내');
