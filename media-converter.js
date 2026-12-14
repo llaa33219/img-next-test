@@ -26,20 +26,71 @@ export async function convertForCensorship(file, env, { mode, targetBytes, maxSe
     throw new Error('미디어 변환 컨테이너 바인딩(MEDIA_CONVERTER)이 설정되지 않았습니다.');
   }
 
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('mode', mode);
+  // FormData 에 File 을 append 하지 않고 multipart 본문을 직접 조립한다.
+  // Workers 런타임의 FormData 는 File 의 내부 버퍼만 직렬화하고 stream() 재정의는 무시한다.
+  // 청크 업로드의 조립 File(upload-handler.js createAssembledFile)은 내부 버퍼가 빈 File 이므로
+  // FormData 로 보내면 컨테이너에 빈 파트가 도착해 "변환할 파일(file) 필드가 없습니다" 400 이 된다.
+  // file.stream() 을 그대로 본문에 끼워 넣어 메모리에 적재하지 않고 스트리밍으로 전송한다.
+  const boundary = '----imgnext' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+  const encoder = new TextEncoder();
+  // 헤더 인젝션 방지: filename 과 Content-Type 에서 따옴표/줄바꿈을 제거한다
+  const safeName = String(file.name ?? '').replace(/["\r\n]/g, '');
+  const safeType = String(file.type || 'application/octet-stream').replace(/[\r\n]/g, '');
+  const partHeader = (disposition) =>
+    encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; ${disposition}\r\nContent-Type: ${safeType}\r\n\r\n`);
+  // 필드 값은 본문이지만 파트 경계를 위조할 수 없게 줄바꿈을 제거한다
+  const field = (name, value) => encoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${String(value).replace(/[\r\n]/g, '')}\r\n`);
+
+  // multipart 규격: 각 파트 본문 뒤에는 \r\n--boundary 가 온다
+  const head = partHeader(`name="file"; filename="${safeName}"`);
+  const fileEnd = encoder.encode('\r\n');
+  const tail = [field('mode', mode)];
   if (targetBytes !== undefined && targetBytes !== null) {
-    formData.append('targetBytes', String(targetBytes));
+    tail.push(field('targetBytes', targetBytes));
   }
   if (maxSeconds !== undefined && maxSeconds !== null) {
-    formData.append('maxSeconds', String(maxSeconds));
+    tail.push(field('maxSeconds', maxSeconds));
   }
+  const closing = encoder.encode(`--${boundary}--\r\n`);
+
+  // 앞(head) → file.stream() → 뒤(fileEnd + mode/targetBytes/maxSeconds + 종료 경계) 순서로 이어붙인 스트림.
+  // pull 기반으로 한 청크씩만 내보내 소비 속도에 맞춰 역압이 유지된다(대용량에서 큐 무제한 증가 방지).
+  const reader = file.stream().getReader();
+  let sentHead = false, sentFile = false, sentEnd = false, sentClosing = false;
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        if (!sentHead) { sentHead = true; controller.enqueue(head); return; }
+        if (!sentFile) {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) { sentFile = true; break; }
+            if (value && value.byteLength > 0) { controller.enqueue(value); return; }
+          }
+        }
+        if (!sentEnd) { sentEnd = true; controller.enqueue(fileEnd); return; }
+        if (tail.length > 0) { controller.enqueue(tail.shift()); return; }
+        if (!sentClosing) { sentClosing = true; controller.enqueue(closing); return; }
+        controller.close();
+      } catch (e) {
+        controller.error(e);
+      }
+    },
+    cancel() {
+      reader.cancel().catch(() => {});
+    }
+  });
 
   const index = Math.floor(Math.random() * INSTANCE_COUNT);
   const response = await env.MEDIA_CONVERTER
     .getByName(`convert-${index}`)
-    .fetch(new Request(CONVERT_URL, { method: 'POST', body: formData }));
+    .fetch(new Request(CONVERT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body,
+      duplex: 'half'
+    }));
 
   let result = null;
   try {

@@ -377,8 +377,9 @@ function createAssembledStream(env, uploadId, total) {
 
 /**
  * 조립 스트림을 기존 File 인터페이스와 호환되는 객체로 감싼다.
- * censorship.js → media-converter.js 는 file 을 FormData 에 append 하므로
- * 실제 File 인스턴스에 size/stream 만 재정의해 직렬화가 조립 스트림을 쓰게 한다.
+ * censorship.js → media-converter.js 는 file 을 FormData 에 넣지 않고 stream() 을 multipart 본문으로 직접 스트리밍한다.
+ * 내부 버퍼는 빈 File 이고 size/stream 만 재정의한다 — Workers 의 FormData 직렬화는 내부 버퍼를 쓰므로
+ * 이 객체를 FormData 로 보내면 안 된다(media-converter.js 참고).
  * stream() 은 호출될 때마다 새 조립 스트림을 반환한다(한 번 소비된 스트림 재사용 방지).
  * arrayBuffer() 는 대용량에서 메모리를 초과하므로 명확한 에러를 던진다.
  * @param {Object} env

@@ -3,6 +3,7 @@
 // 목 구성: env.IMAGES(R2) 메모리 목(get/put/head/delete, put 은 스트림을 소비해 저장),
 //         env.AI 목, env.MEDIA_CONVERTER 목(실제 컨테이너처럼 multipart 본문을 파싱해 file 파트를 읽는다).
 import { handleChunkUpload } from '../upload-handler.js';
+import { convertForCensorship } from '../media-converter.js';
 import { checkChunkRateLimit, checkRateLimit, cleanupOldData } from '../rate-limiter.js';
 
 const CATS = ['nudity','partial_nudity','violence','gore','drugs','hate',
@@ -45,14 +46,60 @@ function mockR2({ failBatchOfSize = 0 } = {}) {
   };
 }
 
+// --- Workers 런타임 FormData 직렬화 에뮬레이터 ---
+// Node 의 FormData 는 File 의 stream() 재정의를 존중해 조립 스트림을 그대로 직렬화한다. 반면 Workers 런타임의
+// FormData 는 File 의 "내부 버퍼"(생성 시점 내용)만 직렬화하고 stream()/size 재정의는 무시한다.
+// createAssembledFile 은 내부 버퍼가 빈 File 이므로 FormData 에 넣어 보내면 컨테이너에 빈 파트가 도착한다.
+// 이 에뮬레이터는 globalThis.Request 를 가로채 new Request(url, { body: FormData }) 의 body 를
+// 변환 전에 기록해 둔다(Node 는 init.body 의 FormData 를 req.body 의 ReadableStream 으로 바꿔 버리므로
+// 나중에 req.body 로는 FormData 였는지 알 수 없다). FormData 본문이면 Workers 처럼 File 의 stream()/size
+// 재정의를 버리고 내부 버퍼(Blob.prototype.stream)로 재직렬화한다. ReadableStream 본문은 그대로 통과시킨다.
+// 주의: Node 의 네이티브 FormData 는 재정의된 stream() 을 존중해 조립 스트림을 제대로 보내므로,
+//       이 에뮬레이터 없이는(기존 목만으로는) Workers 의 빈 파일 버그를 재현할 수 없다.
+function installWorkersFormDataEmulator() {
+  const NativeRequest = globalThis.Request;
+  const emu = { reserialized: 0 };
+  class EmulatedRequest extends NativeRequest {
+    constructor(input, init) {
+      super(input, init);
+      if (init && init.body instanceof FormData) this.__formBody = init.body;
+    }
+  }
+  globalThis.Request = EmulatedRequest;
+  // 반환 객체가 곧 카운터 holder — 스프레드로 복사하면 증가가 호출자에게 보이지 않는다
+  return Object.assign(emu, {
+    // Workers 직렬화 동작: 재정의를 버리고 내부 버퍼만 가진 순수 File 로 다시 만든다
+    async workersSerialize(req) {
+      const fd = req.__formBody;
+      if (!fd) return req; // 스트림 본문은 그대로
+      emu.reserialized++;
+      const out = new FormData();
+      for (const [k, v] of fd.entries()) {
+        if (typeof v === 'string') { out.append(k, v); continue; }
+        // 내부 버퍼만 읽는다 — stream() 이 own property 로 재정의돼 있어도 무시된다(Workers 와 동일).
+        // 내부 버퍼의 실제 바이트로 바꿔야 한다(스트림 객체를 그대로 넣으면 "[object ReadableStream]" 으로 직렬화된다).
+        const internal = new Uint8Array(await new Response(Blob.prototype.stream.call(v)).arrayBuffer());
+        out.append(k, new File([internal], v.name, { type: v.type }));
+      }
+      // boundary 는 Node 가 새 FormData 에 맞춰 자동 생성한다(헤더를 복사하면 본문과 어긋난다)
+      return new NativeRequest(req.url, { method: req.method, body: out });
+    },
+    restore() { globalThis.Request = NativeRequest; }
+  });
+}
+
 // --- 변환 컨테이너 목: 실제 컨테이너처럼 요청 본문(multipart)을 직접 파싱해 file 파트 바이트를 꺼낸다 ---
-function mockConverter({ failFor } = {}) {
-  const calls = { convert: 0, modes: [], fileBytes: [] };
+// opts.workersFormData: 위 에뮬레이터로 Workers 직렬화를 재현한다(빈 file 파트는 실제 컨테이너 server.mjs 와 동일하게 파일 없음 → 400)
+function mockConverter({ failFor, workersFormData } = {}) {
+  const calls = { convert: 0, modes: [], fileBytes: [], contentTypes: [], rawBodies: [] };
   const binding = {
     getByName: (name) => ({
-      fetch: async (req) => {
+      fetch: async (origReq) => {
+        const req = workersFormData ? await workersFormData.workersSerialize(origReq) : origReq;
         calls.convert++;
         const raw = Buffer.from(await req.arrayBuffer());
+        calls.contentTypes.push(req.headers.get('content-type'));
+        calls.rawBodies.push(raw);
         const boundary = req.headers.get('content-type').match(/boundary=(.+)$/)[1];
         const sep = Buffer.from('--' + boundary);
         let mode = null, fileBytes = null, fileName = null;
@@ -71,6 +118,11 @@ function mockConverter({ failFor } = {}) {
         }
         calls.modes.push({ name, mode, fileName });
         calls.fileBytes.push(fileBytes);
+        // 실제 컨테이너(container/server.mjs parseMultipart)와 동일: file 파트 본문이 비어 있으면(0바이트)
+        // 쓰기 핸들이 열리지 않아 "파일 없음" 처리된다 → 400
+        if (workersFormData && (!fileBytes || fileBytes.length === 0)) {
+          return Response.json({ success: false, error: '변환할 파일(file) 필드가 없습니다.', code: 'unsupported' }, { status: 400 });
+        }
         if (failFor && fileName === failFor) {
           return Response.json({ success: false, error: `${fileName} 변환 실패`, code: 'convert_failed' }, { status: 400 });
         }
@@ -98,9 +150,9 @@ function mockAI(answerFactory = allFalse) {
   return { AI, calls };
 }
 
-function makeEnv({ answerFactory, failFor, r2FailBatchOfSize } = {}) {
+function makeEnv({ answerFactory, failFor, r2FailBatchOfSize, workersFormData } = {}) {
   const r2 = mockR2(r2FailBatchOfSize ? { failBatchOfSize: r2FailBatchOfSize } : {});
-  const conv = mockConverter({ failFor });
+  const conv = mockConverter({ failFor, workersFormData });
   const ai = mockAI(answerFactory);
   const env = { IMAGES: r2, MEDIA_CONVERTER: conv.binding, AI: ai.AI };
   Object.defineProperty(env, '__r2', { value: r2, enumerable: false });
@@ -468,6 +520,97 @@ console.log('\n[C11] File-like 호환성 — 검열 경로에서 arrayBuffer() �
   const body = await r.json();
   check('200 success(arrayBuffer 미호출 확인)', r.status === 200 && body.success === true, JSON.stringify(body));
   check('컨테이너가 받은 바이트 = 조립 전체', env.__conv.calls.fileBytes[0]?.equals(concat(parts)));
+}
+
+console.log('\n[C23] Workers FormData 직렬화 재현 — 조립 File 이 빈 파일이 아닌 실제 바이트로 컨테이너에 도착');
+// 회귀 대상 버그: media-converter 가 FormData.append("file", 조립File) 로 보내면 Workers 런타임은
+// File 내부 버퍼(빈 File)만 직렬화해 컨테이너에 빈 파트가 도착 → 400 "변환할 파일(file) 필드가 없습니다."
+// Node 의 FormData 는 stream() 재정의를 존중하므로 기존 목만으로는 재현되지 않는다 → 에뮬레이터로 재현한다.
+{
+  const emu = installWorkersFormDataEmulator();
+  try {
+    const env = makeEnv({ workersFormData: emu });
+    const parts = makeParts(3);
+    let r, body;
+    for (let i = 0; i < 3; i++) {
+      const isLast = i === 2;
+      r = await handleChunkUpload(chunkRequest({
+        uploadId: UID, index: i, total: 3, bytes: parts[i],
+        ...(isLast ? { fileName: 'big.mp4', fileType: 'video/mp4', fileSize: 3 * KB } : {})
+      }), env);
+      body = await r.json();
+    }
+    check('Workers 직렬화 재현 하에서도 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+    check('컨테이너가 받은 file 파트 = 빈 파일이 아닌 조립 전체(3KB)', env.__conv.calls.fileBytes[0]?.equals(concat(parts)),
+      `${env.__conv.calls.fileBytes[0]?.length}B`);
+    check('컨테이너에 전송된 본문이 FormData 가 아닌 스트림이다(재직렬화 분기 미통과)', emu.reserialized === 0, String(emu.reserialized));
+    check('Content-Type 이 multipart/form-data + boundary', /^multipart\/form-data; boundary=/.test(env.__conv.calls.contentTypes?.[0] ?? ''), String(env.__conv.calls.contentTypes?.[0]));
+    check('R2 최종 키에도 조립 바이트 무결성', env.__r2.store.get(body.codes?.[0])?.body?.equals(concat(parts)) === true);
+    check('검열 1회 + 컨테이너 1회', env.__ai.calls.run === 1 && env.__conv.calls.convert === 1, `${env.__ai.calls.run}/${env.__conv.calls.convert}`);
+  } finally {
+    emu.restore();
+  }
+}
+{
+  // 에뮬레이터 자체 검증: media-converter 를 거치지 않고 "수정 전 방식(FormData 에 조립 File 을 append)" 그대로
+  // 요청을 만들어 보낸다. (a) 네이티브 Node 만으로는 stream() 재정의가 존중돼 3KB 가 제대로 도착해 버그가
+  // 재현되지 않고, (b) 에뮬레이터를 거치면 내부 버퍼(빈 파일)만 남아 실제 컨테이너와 같은 400 이 된다.
+  const emptyFile = new File([new Uint8Array(0)], 'big.mp4', { type: 'video/mp4' });
+  Object.defineProperty(emptyFile, 'size', { value: 3 * KB });
+  Object.defineProperty(emptyFile, 'stream', { value: () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array(concat(makeParts(3)))); c.close(); } }) });
+  const legacyRequest = () => {
+    const fd = new FormData();
+    fd.append('file', emptyFile);
+    fd.append('mode', 'censor-video');
+    return new Request('https://container/convert', { method: 'POST', body: fd });
+  };
+  {
+    const env = makeEnv(); // 에뮬레이터 없음
+    const res = await env.MEDIA_CONVERTER.getByName('convert-0').fetch(legacyRequest());
+    const data = await res.json();
+    check('(a) 에뮬레이터 없이: FormData 로 보낸 조립 File 은 3KB 가 제대로 도착 — Node 만으로는 버그가 재현되지 않음',
+      data.success === true && env.__conv.calls.fileBytes[0]?.length === 3 * KB, `${env.__conv.calls.fileBytes[0]?.length}B`);
+  }
+  {
+    const emu = installWorkersFormDataEmulator();
+    try {
+      const env = makeEnv({ workersFormData: emu });
+      const res = await env.MEDIA_CONVERTER.getByName('convert-0').fetch(legacyRequest());
+      const data = await res.json();
+      check('(b) 에뮬레이터 통과: file 파트는 0바이트(빈 파일)가 된다', env.__conv.calls.fileBytes[0]?.length === 0, `${env.__conv.calls.fileBytes[0]?.length}B`);
+      check('(b) 실제 컨테이너와 같은 400 메시지를 돌려준다', res.status === 400 && data.error === '변환할 파일(file) 필드가 없습니다.', JSON.stringify(data));
+      check('(b) 재직렬화 횟수 1', emu.reserialized === 1, String(emu.reserialized));
+    } finally {
+      emu.restore();
+    }
+  }
+}
+{
+  // 헤더 인젝션 방지 — filename 에 따옴표/줄바꿈이 있어도 Content-Disposition 헤더가 깨지지 않는다.
+  // 수동 multipart 는 FormData 의 자동 퍼센트 인코딩 보호가 없으므로 media-converter 가 filename 을
+  // 직접 살균해야 한다. HTTP 헤더에는 줄바꿈을 넣을 수 없으므로(브라우저/Worker 모두 거부) 청크 경로가
+  // 아니라 convertForCensorship 를 직접 호출해 file.name 에 개행을 넣은 경우를 검증한다.
+  const env = makeEnv();
+  const convEnv = { MEDIA_CONVERTER: env.MEDIA_CONVERTER };
+  const file = new File([new Uint8Array([1, 2, 3, 4])], 'a"\r\nX-Injected: 1\r\n.mp4', { type: 'video/mp4' });
+  const result = await convertForCensorship(file, convEnv, { mode: 'censor-video' });
+  check('따옴표/줄바꿈 파일명 → 변환 성공', result?.kind === 'video' && env.__conv.calls.convert === 1, JSON.stringify(result?.kind));
+  const raw = env.__conv.calls.rawBodies?.[0];
+  const head = raw ? raw.toString('latin1').split('\r\n\r\n')[0] : '';
+  check('파트 헤더는 한 줄의 Content-Disposition 으로 안전하게 전송', head.includes('filename="aX-Injected: 1.mp4"'), head);
+  check('파트 헤더에 주입 헤더 없음(X-Injected 가 별도 헤더로 해석되지 않음)', !/\r\nX-Injected:/.test(head), head);
+  check('컨테이너가 받은 file 파트 바이트 = 4바이트(내용 유지)', env.__conv.calls.fileBytes[0]?.equals(Buffer.from([1, 2, 3, 4])));
+}
+{
+  // 현실 경로: 따옴표만 포함된 파일명은 청크 업로드 헤더로 전송 가능 → handleChunkUpload 경유 회귀
+  const env = makeEnv();
+  const r = await handleChunkUpload(chunkRequest({
+    uploadId: UID, index: 0, total: 1, bytes: Buffer.alloc(8, 1),
+    fileName: encodeURIComponent('my "cool" video.mp4'), fileType: 'video/mp4', fileSize: 8
+  }), env);
+  const body = await r.json();
+  check('따옴표 포함 파일명(청크 경로) → 200 success', r.status === 200 && body.success === true, JSON.stringify(body));
+  check('따옴표는 filename 에서 제거됨', env.__conv.calls.modes[0]?.fileName === 'my cool video.mp4', String(env.__conv.calls.modes[0]?.fileName));
 }
 
 console.log('\n[C12] 보안 — _chunk/ 임시 키는 GET 어떤 경로로도 접근 불가 (404)');

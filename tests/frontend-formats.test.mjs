@@ -74,6 +74,12 @@ console.log('\n[3] 소스 파일 검사');
   check("script.min.js: 재시도 로직(MAX_RETRIES 또는 retries) 존재", /\b(MAX_RETRIES|retries)\b/.test(scriptMin));
   check("script.min.js: 10GB 파일 크기 상한 검사 존재", /10737418240|10\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024/.test(scriptMin));
   check("script.min.js: 커스텀 이름 사전 차단 문구('영문, 숫자, 기호만') 부재", !scriptMin.includes('영문, 숫자, 기호만'));
+  // 진행 표시는 '검열 중(세부 내용)...' 형태로 통일 — '업로드 중(N/M 청크)' 은 실제로는 검열 준비 단계라 오해를 부른다
+  check("script.min.js: 청크 진행 문구 '업로드 중... (' 부재", !scriptMin.includes("업로드 중... ("));
+  check("script.min.js: 구형 진행 문구 '검열 중...' 부재(세부 내용 괄호 필수)", !scriptMin.includes("검열 중..."));
+  check("script.min.js: 청크 전송 단계 '검열 중(파일 전송 N/M)...' 존재", scriptMin.includes("검열 중(파일 전송 ${index + 1}/${total})..."));
+  check("script.min.js: 서버 검열 대기 '검열 중(콘텐츠 분석)...' 존재", scriptMin.includes("검열 중(콘텐츠 분석)..."));
+  check("script.min.js: R2 저장 단계 '검열 중(저장)...' 존재", scriptMin.includes("검열 중(저장)..."));
   check(
     "script.min.js: X-Custom-Name을 encodeURIComponent로 전송",
     /headers\['X-Custom-Name'\]\s*=\s*encodeURIComponent\s*\(/.test(scriptMin) ||
