@@ -66,6 +66,20 @@ console.log('\n[3] 소스 파일 검사');
   check("script.min.js: response.json() 직접 호출 부재", !/response\s*\.\s*json\s*\(/.test(scriptMin));
   check("script.min.js: 비JSON 응답을 위한 JSON.parse 사용", /JSON\s*\.\s*parse\s*\(/.test(scriptMin));
   check("script.min.js: 상태코드 413 분기 존재", /response\s*\.\s*status\s*===\s*413\b/.test(scriptMin));
+  check("script.min.js: 청크 업로드 엔드포인트 'upload/chunk' 존재", scriptMin.includes('upload/chunk'));
+  check("script.min.js: 청크 헤더 'X-Upload-Id' 존재", scriptMin.includes('X-Upload-Id'));
+  check("script.min.js: 청크 크기 상수(CHUNK_SIZE 또는 50*1024*1024) 존재", /CHUNK_SIZE|50\s*\*\s*1024\s*\*\s*1024/.test(scriptMin));
+  check("script.min.js: 업로드 ID 생성 'crypto.randomUUID' 존재", scriptMin.includes('crypto.randomUUID'));
+  check("script.min.js: 파일 분할 'slice(' 존재", scriptMin.includes('slice('));
+  check("script.min.js: 재시도 로직(MAX_RETRIES 또는 retries) 존재", /\b(MAX_RETRIES|retries)\b/.test(scriptMin));
+  check("script.min.js: 2GB 파일 크기 상한 검사 존재", /2147483648|2\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024/.test(scriptMin));
+  check("script.min.js: 커스텀 이름 사전 차단 문구('영문, 숫자, 기호만') 부재", !scriptMin.includes('영문, 숫자, 기호만'));
+  check(
+    "script.min.js: X-Custom-Name을 encodeURIComponent로 전송",
+    /headers\['X-Custom-Name'\]\s*=\s*encodeURIComponent\s*\(/.test(scriptMin) ||
+      (/const\s+sendCustomName\s*=\s*customName\s*\?\s*encodeURIComponent\s*\(\s*customName\s*\)\s*:\s*''/.test(scriptMin) &&
+        /headers\['X-Custom-Name'\]\s*=\s*sendCustomName/.test(scriptMin))
+  );
 
   const indexHtml = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
   const acceptMatch = indexHtml.match(/accept="([^"]*)"/);

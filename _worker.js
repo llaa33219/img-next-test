@@ -3,7 +3,7 @@
 // ==============================
 
 import { checkRateLimit, cleanupOldData } from './rate-limiter.js';
-import { handleUpload } from './upload-handler.js';
+import { handleUpload, handleChunkUpload } from './upload-handler.js';
 import { addCorsHeaders } from './utils.js';
 import { renderHTML, renderApiDocs, renderMediaTag } from './html-templates.js';
 
@@ -60,6 +60,11 @@ async function handleRequest(request, env, ctx) {
     // 2) [POST] /api/upload => API 전용 업로드 엔드포인트 (외부용)
     else if (request.method === 'POST' && path === '/api/upload') {
       return await handlePostUpload(request, env, ctx, url, true);
+    }
+
+    // 2-1) [POST] /upload/chunk => 대용량 청크 업로드 (50MB 단위 분할, 마지막 청크에서 조립)
+    else if (request.method === 'POST' && path === '/upload/chunk') {
+      return await handleChunkUpload(request, env);
     }
 
     // 3) [GET] /api => API 문서 제공
@@ -167,6 +172,12 @@ async function handlePostUpload(request, env, ctx, url, isApiEndpoint) {
  * @returns {Response} - 응답 객체
  */
 async function handleGetRequest(request, env, url) {
+  // 보안: 검열 전 임시 청크(_chunk/)는 어떤 경로로도 접근 불가 — 단일/다중/raw/뷰어 전부 404
+  const decodedPath = decodeURIComponent(url.pathname.slice(1));
+  if (decodedPath.startsWith('_chunk/') || decodedPath.split(',').some(c => c.startsWith('_chunk/'))) {
+    return new Response('Not Found', { status: 404 });
+  }
+
   // 정적 파일 요청
   if (url.pathname.includes('.')) {
     return env.ASSETS.fetch(request);
