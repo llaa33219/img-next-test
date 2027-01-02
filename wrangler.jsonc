@@ -53,5 +53,24 @@
       "type": "durable-object",
       "storage": "sqlite"
     }
+  },
+
+  // 후검열(2차 정밀 검열) 비동기 큐 — 이미지 저장 후 R2 키만 전달
+  "queues": {
+    "producers": [
+      {
+        "queue": "post-censor",
+        "binding": "POST_CENSOR_QUEUE"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "post-censor",
+        "max_batch_size": 1,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "max_concurrency": 2
+      }
+    ]
   }
 }

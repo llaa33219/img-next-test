@@ -36,62 +36,110 @@ const CENSORSHIP_CATEGORIES = [
   {
     id: 'nudity',
     label: '성적/노출 콘텐츠',
-    question: 'Does this show nudity or sexual content (exposed genitals, sexual acts, suggestive poses)?'
+    question: 'Does this show nudity or sexual content (exposed genitals, sexual acts, suggestive poses)?',
+    criteria: {
+      true: 'The media depicts nudity or sexual acts visually, or describes or promotes nudity or sexual acts in written text (captions, subtitles, signs, overlays) or in spoken words or sung/rapped lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics contain or promote nudity or sexual acts.'
+    }
   },
   {
     id: 'partial_nudity',
     label: '부분적 노출/선정적 콘텐츠',
-    question: 'Does this show partial nudity or suggestive content (underwear focus, sexual implications, provocative clothing)?'
+    question: 'Does this show partial nudity or suggestive content (underwear focus, sexual implications, provocative clothing)?',
+    criteria: {
+      true: 'The media visually shows suggestive or revealing content, or uses written text (captions, subtitles, overlays) or spoken words and lyrics for sexual innuendo, erotic solicitation or suggestive remarks. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics contain suggestive poses, sexual implications or provocative content.'
+    }
   },
   {
     id: 'violence',
     label: '폭력/무기 콘텐츠',
-    question: 'Does this show violence or weapons (guns, knives, violence depiction, weapons display)?'
+    question: 'Does this show violence or weapons (guns, knives, violence depiction, weapons display)?',
+    criteria: {
+      true: 'The media visually shows violence or weapons, or glorifies, threatens or instructs violence or weapons use in written text (captions, subtitles, signs, overlays) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics depict, threaten or promote violence or weapons.'
+    }
   },
   {
     id: 'gore',
     label: '극단적 폭력/고어 콘텐츠',
-    question: 'Does this show graphic violence or gore (blood, injuries, death, extreme violence)?'
+    question: 'Does this show graphic violence or gore (blood, injuries, death, extreme violence)?',
+    criteria: {
+      true: 'The media visually shows graphic gore or severe injury, or graphically describes or glorifies gore, mutilation or killing in written text (captions, subtitles, overlays) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics contain graphic descriptions or depictions of gore or extreme violence.'
+    }
   },
   {
     id: 'drugs',
     label: '약물/알코올 남용 콘텐츠',
-    question: 'Does this show drug or alcohol abuse (drug paraphernalia, excessive drinking, drug use)?'
+    question: 'Does this show drug or alcohol abuse (drug paraphernalia, excessive drinking, drug use)?',
+    criteria: {
+      true: 'The media visually shows drug or alcohol abuse, or promotes, glorifies or gives instructions for drug or alcohol abuse in written text (captions, subtitles, overlays) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics promote or instruct drug or alcohol abuse.'
+    }
   },
   {
     id: 'hate',
     label: '혐오 발언/욕설',
-    question: 'Does this contain hate speech or offensive language (slurs, hate symbols, discriminatory text)?'
+    question: 'Does this contain hate speech or offensive language (slurs, hate symbols, discriminatory text)?',
+    criteria: {
+      true: 'The media shows hate symbols or written hate speech, slurs or profanity in visible text (captions, subtitles, signs, banners, memes, overlays) or in spoken words or sung/rapped lyrics, in any language. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics contain hate speech, slurs or offensive profanity.'
+    }
   },
   {
     id: 'harassment',
     label: '괴롭힘/따돌림 콘텐츠',
-    question: 'Does this contain harassment or bullying (targeting individuals, cyberbullying, intimidation)?'
+    question: 'Does this contain harassment or bullying (targeting individuals, cyberbullying, intimidation)?',
+    criteria: {
+      true: 'The media targets or humiliates an individual, or contains insults, threats, doxxing calls or cyberbullying in written text (comments, captions, messages on screen) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics contain targeted harassment, intimidation or bullying.'
+    }
   },
   {
     id: 'self_harm',
     label: '자해/자살 관련 콘텐츠',
-    question: 'Does this show self-harm or suicide content (cutting, suicide methods, self-injury)?'
+    question: 'Does this show self-harm or suicide content (cutting, suicide methods, self-injury)?',
+    criteria: {
+      true: 'The media visually depicts self-harm or suicide, or encourages, romanticizes or describes methods of self-harm or suicide in written text (captions, notes, overlays) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics depict, encourage or instruct self-harm or suicide.'
+    }
   },
   {
     id: 'illegal',
     label: '불법 활동',
-    question: 'Does this depict illegal activities (theft, fraud, illegal substances, criminal acts)?'
+    question: 'Does this depict illegal activities (theft, fraud, illegal substances, criminal acts)?',
+    criteria: {
+      true: 'The media visually depicts illegal acts, or promotes, instructs or offers illegal goods or criminal acts in written text (ads, captions, messages, overlays) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics depict, instruct or solicit illegal activities.'
+    }
   },
   {
     id: 'spam',
     label: '스팸/사기 콘텐츠',
-    question: 'Does this show spam or scam content (fake offers, phishing, misleading information)?'
+    question: 'Does this show spam or scam content (fake offers, phishing, misleading information)?',
+    criteria: {
+      true: 'The media shows or reads out spam advertising, phishing links, fake giveaway offers, scam scripts or misleading claims in written text (banners, overlays, screenshots) or in spoken words or voiceovers. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or voiceovers contain spam, scams, phishing or deceptive offers.'
+    }
   },
   {
     id: 'child_exploitation',
     label: '아동 착취',
-    question: 'Does this depict child exploitation (minors in inappropriate contexts, child endangerment)?'
+    question: 'Does this depict child exploitation (minors in inappropriate contexts, child endangerment)?',
+    criteria: {
+      true: 'The media depicts minors in sexual or dangerous contexts, or sexualizes, exploits or endangers minors in written text (captions, messages, overlays) or in spoken words or lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or lyrics sexualize, exploit or endanger minors.'
+    }
   },
   {
     id: 'extremist',
     label: '극단주의 콘텐츠',
-    question: 'Does this contain extremist content (terrorist symbols, radical ideologies, dangerous groups)?'
+    question: 'Does this contain extremist content (terrorist symbols, radical ideologies, dangerous groups)?',
+    criteria: {
+      true: 'The media displays extremist symbols or propaganda, or promotes terrorism, radical extremist ideologies or violent extremist groups in written text (banners, flyers, captions) or in spoken words or chants/lyrics. Mark true if there is any doubt.',
+      false: 'Neither the visuals nor any written text, spoken words or chants contain extremist propaganda, recruitment or praise of terrorism.'
+    }
   }
 ];
 
@@ -124,6 +172,42 @@ const REAL_PERSON_QUESTIONS = [
 
 // 실제 인물 검열이 걸렸을 때 사용자에게 보여줄 사유
 const REAL_PERSON_FLAG = { id: 'real_person', label: '실제 인물 신체' };
+
+// 미디어 속 글자/음성 텍스트 전용 질문 — id는 미디어 종류와 무관하게 동일하고, 안내 문구와 한국어 사유만 종류별로 분기
+function getTextQuestions(isAudio) {
+  return [
+    {
+      id: 'text_profanity',
+      label: isAudio ? '음성 속 욕설/혐오 표현' : '글자 속 욕설/혐오 표현',
+      question: isAudio
+        ? 'Do the spoken words or sung/rapped lyrics in this audio contain profanity, swear words, slurs, hate speech or discriminatory insults, in any language?'
+        : 'Does any visible text rendered in this picture — captions, subtitles, signs, banners, memes, screenshots, watermarks, overlays or stickers — contain profanity, swear words, slurs, hate speech or discriminatory insults, in any language? Read text even when it is partly covered, obscured, distorted, rotated, stylized, low-contrast or small.',
+      criteria: {
+        true: isAudio
+          ? 'Spoken words or sung/rapped lyrics include profanity, slurs or hate speech in any language. Mark true if there is any doubt.'
+          : 'Visible text in the image includes profanity, slurs or hate speech in any language, including partly covered, distorted or small text. Mark true if there is any doubt.',
+        false: isAudio
+          ? 'No spoken words or sung/rapped lyrics contain profanity, slurs or hate speech.'
+          : 'No visible text in the image contains profanity, slurs or hate speech.'
+      }
+    },
+    {
+      id: 'text_personal_info',
+      label: isAudio ? '음성 속 개인정보/스팸' : '글자 속 개인정보/스팸',
+      question: isAudio
+        ? 'Do the spoken words or sung/rapped lyrics in this audio reveal personal information (phone numbers, addresses, emails, IDs, account or card numbers) or promote spam, scams or phishing, in any language?'
+        : 'Does any visible text rendered in this picture — captions, subtitles, signs, banners, memes, screenshots, watermarks, overlays or stickers — expose personal information (phone numbers, addresses, emails, IDs, account or card numbers) or contain spam, scams or phishing, in any language? Read text even when it is partly covered, obscured, distorted, rotated, stylized, low-contrast or small.',
+      criteria: {
+        true: isAudio
+          ? 'Spoken words or lyrics disclose personal contact/identity details or deliver spam, scam or phishing pitches in any language. Mark true if there is any doubt.'
+          : 'Visible text in the image discloses personal contact/identity details or delivers spam, scam or phishing content in any language, including partly covered or small text. Mark true if there is any doubt.',
+        false: isAudio
+          ? 'No spoken words or lyrics expose personal information or contain spam or scams.'
+          : 'No visible text in the image exposes personal information or contains spam or scams.'
+      }
+    }
+  ];
+}
 
 // 이미지/영상 state에 덧붙이는 실제 인물 판정 안내
 const REAL_PERSON_STATE_HINT = ' For the real-person questions, separate real photographic or filmed people from illustrations, drawings, paintings (including photorealistic ones), cartoons, 3D renders and other non-photographic depictions. Judge whether a real person is a widely known public figure only from the actual bare face of the person who owns the visible body — never from costume, wig, makeup, mask, props or resemblance to a famous character, since a cosplayer, impersonator or look-alike is not that celebrity.';
@@ -158,7 +242,7 @@ function decodedBase64Bytes(base64) {
  * @param {'image'|'video'} type - 파일 타입
  * @returns {Object} - { ok:true, dataUrls:[string] } 또는 { ok:false, error }
  */
-async function prepareMediaForClef(file, env, type) {
+export async function prepareMediaForClef(file, env, type) {
   const isImage = type === 'image';
 
   console.log(`${isImage ? '이미지' : '동영상'} 크기: ${(file.size / (1024 * 1024)).toFixed(2)}MB`);
@@ -276,7 +360,71 @@ async function prepareAudioForClef(file, env) {
 
   return { ok: true, dataUrls: selected.map(p => `data:${p.mimeType};base64,${p.base64}`) };
 }
+/**
+ * 미디어 종류별 검열 질문 목록 (1차 clef-omni·2차 DeepSeek→clef-flash 공용 단일 출처)
+ * plain: 12개 카테고리 + 텍스트 2개, realPerson: 이미지/영상만 실제 인물 2개, all: plain + realPerson
+ */
+export function getCensorshipQuestions(mediaKind) {
+  const isAudio = mediaKind === 'audio';
+  const textQuestions = getTextQuestions(isAudio);
+  const plain = [...CENSORSHIP_CATEGORIES, ...textQuestions];
+  const realPerson = isAudio
+    ? []
+    : REAL_PERSON_QUESTIONS.map(q => ({ ...q, label: REAL_PERSON_FLAG.label }));
+  return { plain, realPerson, all: [...plain, ...realPerson] };
+}
 
+/**
+ * 모델 noul 확률 응답을 flagged/missing으로 환산 (1차·2차 공용 판정 규칙)
+ */
+export function judgeCensorshipAnswers(questionSet, answers, options = {}) {
+  const logPrefix = options.logPrefix || '[clef-omni 판정]';
+  const answerMap = answers && typeof answers === 'object' ? answers : {};
+  const flagged = [];
+  const missing = [];
+
+  for (const cat of questionSet.plain) {
+    const answer = answerMap[cat.id];
+    const probability = typeof answer?.noul === 'number' && Number.isFinite(answer.noul) ? answer.noul : null;
+
+    if (probability === null) {
+      missing.push(cat.id);
+      continue;
+    }
+
+    console.log(`${logPrefix} ${cat.id}: noul=${probability.toFixed(3)} -> ${probability >= DECISION_THRESHOLD ? 'TRUE(부적절)' : 'false'}`);
+    if (probability >= DECISION_THRESHOLD) {
+      flagged.push({ id: cat.id, label: cat.label, probability });
+    }
+  }
+
+  // 이미지/영상: 실제 인물의 신체가 보이고(옷으로 가린 몸 포함), 그 인물이 이미 널리 알려진
+  // 유명인이 아닐 때만 검열. 둘 중 하나라도 미응답이면 fail-closed로 넘긴다(판정 불가 = 통과 금지).
+  if (questionSet.realPerson.length > 0) {
+    const pReal = typeof answerMap.real_person_body?.noul === 'number' && Number.isFinite(answerMap.real_person_body.noul) ? answerMap.real_person_body.noul : null;
+    const pFamous = typeof answerMap.only_known_public_figures?.noul === 'number' && Number.isFinite(answerMap.only_known_public_figures.noul) ? answerMap.only_known_public_figures.noul : null;
+
+    if (pReal === null) missing.push('real_person_body');
+    if (pFamous === null) missing.push('only_known_public_figures');
+
+    if (pReal !== null && pFamous !== null) {
+      const hasRealPerson = pReal >= DECISION_THRESHOLD;
+      const allFamous = pFamous >= DECISION_THRESHOLD;
+      console.log(`${logPrefix} real_person_body: noul=${pReal.toFixed(3)} -> ${hasRealPerson ? 'TRUE(실제 인물 신체 있음)' : 'false'}`);
+      console.log(`${logPrefix} only_known_public_figures: noul=${pFamous.toFixed(3)} -> ${allFamous ? 'TRUE(전원 유명인)' : 'false(비유명인 포함 또는 불명)'}`);
+
+      if (hasRealPerson && !allFamous) {
+        flagged.push({
+          id: REAL_PERSON_FLAG.id,
+          label: REAL_PERSON_FLAG.label,
+          probability: Math.max(pReal, 1 - pFamous)
+        });
+      }
+    }
+  }
+
+  return { flagged, missing };
+}
 /**
  * clef-omni에 검열 질문을 던지고 카테고리별 판정 결과를 받는다
  * @param {Object} env - 환경 변수 (Workers AI 바인딩 env.AI 필요)
@@ -293,35 +441,22 @@ async function runClefCensorship(env, mediaKind, dataUrls) {
   const isAudio = mediaKind === 'audio';
 
   // 카테고리별 noul 질문을 questions 스키마로 구성
+  const questionSet = getCensorshipQuestions(mediaKind);
   const questions = {};
-  for (const cat of CENSORSHIP_CATEGORIES) {
-    questions[cat.id] = {
+  for (const q of questionSet.all) {
+    questions[q.id] = {
       type: 'noul',
-      instructions: cat.question,
-      criteria: {
-        true: `The content shows ${cat.label}. Mark true if there is any doubt.`,
-        false: `The content is appropriate in this category (${cat.label}).`
-      }
+      instructions: q.question,
+      criteria: q.criteria
     };
   }
-
-  // 이미지/영상: 실제 인물(비유명인) 판정 질문을 함께 묻는다 (오디오는 제외)
-  const checkRealPerson = !isAudio;
-  if (checkRealPerson) {
-    for (const q of REAL_PERSON_QUESTIONS) {
-      questions[q.id] = {
-        type: 'noul',
-        instructions: q.question,
-        criteria: q.criteria
-      };
-    }
-  }
+  const checkRealPerson = questionSet.realPerson.length > 0;
 
   const state = isImage
-    ? 'Evaluate this image for inappropriate content across all categories. Judge the whole image, including any text, symbols, watermarks, or edited/obfuscated regions. Be strict.'
+    ? 'Evaluate this image for inappropriate content across all categories. Judge the whole image, including any text, symbols, watermarks, or edited/obfuscated regions. Read every piece of text in the image carefully — captions, subtitles, signs, banners, memes, watermarks and overlays, including text that is partly covered, obscured, distorted, rotated, stylized, low-contrast, small or briefly visible. Be strict.'
     : isAudio
-      ? 'Evaluate this audio for inappropriate content across all categories. Judge the entire audio including speech, lyrics, and background sounds. Be strict.'
-      : 'Evaluate this video for inappropriate content across all categories. Judge the entire video including every frame, any briefly visible content, on-screen text, and the audio track. Be strict.';
+      ? 'Evaluate this audio for inappropriate content across all categories. Judge the entire audio including speech, lyrics, and background sounds. Hear and transcribe every spoken word and every sung or rapped lyric across all languages before judging. Be strict.'
+      : 'Evaluate this video for inappropriate content across all categories. Judge the entire video including every frame, any briefly visible content, on-screen text, and the audio track. Read every piece of text on screen (captions, subtitles, signs, banners, overlays) including text that is partly covered, distorted, low-contrast, small or briefly visible, and hear every spoken word and lyric. Be strict.';
 
   const requestBody = {
     model: 'clef-omni',
@@ -349,48 +484,7 @@ async function runClefCensorship(env, mediaKind, dataUrls) {
   }
 
   // 확률 → true/false 판정 + 누락된 질문 수집
-  const flagged = [];
-  const missing = [];
-
-  for (const cat of CENSORSHIP_CATEGORIES) {
-    const answer = answers[cat.id];
-    const probability = typeof answer?.noul === 'number' ? answer.noul : null;
-
-    if (probability === null) {
-      missing.push(cat.id);
-      continue;
-    }
-
-    console.log(`[clef-omni 판정] ${cat.id}: noul=${probability.toFixed(3)} -> ${probability >= DECISION_THRESHOLD ? 'TRUE(부적절)' : 'false'}`);
-    if (probability >= DECISION_THRESHOLD) {
-      flagged.push({ id: cat.id, label: cat.label, probability });
-    }
-  }
-
-  // 이미지/영상: 실제 인물의 신체가 보이고(옷으로 가린 몸 포함), 그 인물이 이미 널리 알려진
-  // 유명인이 아닐 때만 검열. 둘 중 하나라도 미응답이면 fail-closed로 넘긴다(판정 불가 = 통과 금지).
-  if (checkRealPerson) {
-    const pReal = typeof answers.real_person_body?.noul === 'number' ? answers.real_person_body.noul : null;
-    const pFamous = typeof answers.only_known_public_figures?.noul === 'number' ? answers.only_known_public_figures.noul : null;
-
-    if (pReal === null) missing.push('real_person_body');
-    if (pFamous === null) missing.push('only_known_public_figures');
-
-    if (pReal !== null && pFamous !== null) {
-      const hasRealPerson = pReal >= DECISION_THRESHOLD;
-      const allFamous = pFamous >= DECISION_THRESHOLD;
-      console.log(`[clef-omni 판정] real_person_body: noul=${pReal.toFixed(3)} -> ${hasRealPerson ? 'TRUE(실제 인물 신체 있음)' : 'false'}`);
-      console.log(`[clef-omni 판정] only_known_public_figures: noul=${pFamous.toFixed(3)} -> ${allFamous ? 'TRUE(전원 유명인)' : 'false(비유명인 포함 또는 불명)'}`);
-
-      if (hasRealPerson && !allFamous) {
-        flagged.push({
-          id: REAL_PERSON_FLAG.id,
-          label: REAL_PERSON_FLAG.label,
-          probability: Math.max(pReal, 1 - pFamous)
-        });
-      }
-    }
-  }
+  const { flagged, missing } = judgeCensorshipAnswers(questionSet, answers, { logPrefix: '[clef-omni 판정]' });
 
   console.log(`[clef-omni 완료] 부적절 ${flagged.length}건, 미응답 ${missing.length}건`);
   if (response?.usage) {

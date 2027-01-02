@@ -6,6 +6,7 @@ import { checkRateLimit, checkChunkRateLimit, cleanupOldData } from './rate-limi
 import { handleUpload, handleChunkUpload } from './upload-handler.js';
 import { addCorsHeaders } from './utils.js';
 import { renderHTML, renderApiDocs, renderMediaTag } from './html-templates.js';
+import { runPostCensorship } from './post-censorship.js';
 
 export { MediaConverter } from './media-container.js';
 
@@ -25,6 +26,39 @@ export default {
       statusText: response.statusText,
       headers
     });
+  },
+  async queue(batch, env, ctx) {
+    for (const message of batch.messages) {
+      const key = message.body?.key;
+      if (typeof key !== 'string' || !key) {
+        console.log(`[후검열 큐] 유효하지 않은 키, 메시지 확인(ack) 처리`);
+        message.ack();
+        continue;
+      }
+      try {
+        const result = await runPostCensorship(env, key);
+        if (result.ok || result.reason === 'not_found') {
+          message.ack();
+        } else if (result.reason === 'inappropriate') {
+          console.log(`[후검열 큐] 모듈에서 이미 플레이스홀더로 교체 완료 key=${key}`);
+          message.ack();
+        } else if (result.reason === 'unverifiable') {
+          console.log(`[후검열 큐] 검증 불가(unverifiable) 결과, 모듈 정책 적용됨 key=${key}:`, result.detail);
+          message.ack();
+        } else {
+          console.log(`[후검열 큐] 알 수 없는 검열 결과 key=${key}:`, result);
+          message.ack();
+        }
+      } catch (e) {
+        console.log(`[후검열 큐] 후검열 처리 오류 key=${key} attempts=${message.attempts}:`, e);
+        if (message.attempts >= 3) {
+          console.log(`[후검열 큐] 후검열 포기 — 원본 유지 key=${key} attempts=${message.attempts}`);
+          message.ack();
+        } else {
+          message.retry();
+        }
+      }
+    }
   }
 };
 

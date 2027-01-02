@@ -5,7 +5,8 @@ const CATS = ['nudity','partial_nudity','violence','gore','drugs','hate',
               'harassment','self_harm','illegal','spam','child_exploitation','extremist'];
 // 이미지/영상 전용 실제 인물 판정 질문 (censorship.js의 REAL_PERSON_QUESTIONS와 같은 키)
 const REAL_PERSON_Q = ['real_person_body', 'only_known_public_figures'];
-const ALL_Q = [...CATS, ...REAL_PERSON_Q];
+const TEXT_Q = ['text_profanity', 'text_personal_info'];
+const ALL_Q = [...CATS, ...REAL_PERSON_Q, ...TEXT_Q];
 
 let passed = 0, failed = 0;
 function check(name, cond, extra='') {
@@ -59,8 +60,8 @@ function mockAI(answerFactory) {
       run: async (model, body) => {
         if (!body || body.model !== 'clef-omni') throw new Error('bad model selector');
         if (!body.state) throw new Error('missing state');
-        // 이미지/영상은 실제 인물 질문 2개가 추가되어 14개, 오디오는 12개
-        const wantQuestions = body.audio ? 12 : 14;
+        // 이미지/영상은 실제 인물 2개 + 텍스트 2개가 추가되어 16개, 오디오는 텍스트 2개가 추가되어 14개
+        const wantQuestions = body.audio ? 14 : 16;
         if (!body.questions || Object.keys(body.questions).length !== wantQuestions) throw new Error('bad questions');
         return { model: 'clef-omni', answers: answerFactory(body), usage: { input_tokens: 10, output_tokens: 1 } };
       }
@@ -266,7 +267,7 @@ function pngFile(bytes = 64) { return file('image/png', bytes, 'a.png'); }
   const env = { ...mockConverter(() => imageParts()), AI: { run: async (m,b)=>{ captured=b; return { model:'clef-omni', answers: allFalse(), usage:{input_tokens:1,output_tokens:1} }; }}};
   await handleImageCensorship(pngFile(), env);
   const q = captured.questions;
-  check('이미지: 14개 질문(기본 12 + 실제 인물 2)', Object.keys(q).length === 14, String(Object.keys(q).length));
+  check('이미지: 16개 질문(기본 12 + 실제 인물 2 + 텍스트 2)', Object.keys(q).length === 16, String(Object.keys(q).length));
   check('실제 인물 질문 2개 포함', REAL_PERSON_Q.every(k => q[k]?.type === 'noul'), JSON.stringify(Object.keys(q)));
   check('실제 인물 질문에 instructions/criteria', REAL_PERSON_Q.every(k => typeof q[k]?.instructions === 'string' && q[k].instructions.length > 0 && q[k].criteria?.true && q[k].criteria?.false));
   check('실제 인물 질문에 옷으로 가린 몸 포함 안내', q.real_person_body?.instructions.includes('clothed'), q.real_person_body?.instructions);
@@ -303,7 +304,7 @@ function pngFile(bytes = 64) { return file('image/png', bytes, 'a.png'); }
   check('images 미사용', captured?.images === undefined);
   check('videos 미사용', captured?.videos === undefined);
   check('오디오용 state 문구', typeof captured?.state === 'string' && captured.state.startsWith('Evaluate this audio for inappropriate content'), String(captured?.state).slice(0,60));
-  check('오디오: 12개 질문 유지(실제 인물 질문 없음)', captured?.questions && Object.keys(captured.questions).length === 12, String(Object.keys(captured?.questions ?? {}).length));
+  check('오디오: 14개 질문(기본 12 + 텍스트 2, 실제 인물 질문 없음)', captured?.questions && Object.keys(captured.questions).length === 14, String(Object.keys(captured?.questions ?? {}).length));
   check('오디오: 실제 인물 질문 미포함', REAL_PERSON_Q.every(k => captured?.questions?.[k] === undefined), JSON.stringify(Object.keys(captured?.questions ?? {})));
   check('오디오: state에 실제 인물 안내 없음', !String(captured?.state).includes('real-person questions'), String(captured?.state));
 }
@@ -470,6 +471,98 @@ function pngFile(bytes = 64) { return file('image/png', bytes, 'a.png'); }
     model:'clef-omni', answers: withRealPerson(0.99, 0.01), usage:{input_tokens:1,output_tokens:1} }) }};
   const r = await handleAudioCensorship(file('audio/mpeg', 64, 'a.mp3'), env);
   check('ok=true', r.ok === true, JSON.stringify(r));
+}
+
+// --- 31. 텍스트 전용 noul 질문 2개 — 이미지/영상/오디오 모두 포함 + 종류별 분기 ---
+async function captureCensorshipRequest(kind) {
+  let captured = null;
+  const converter = kind === 'audio'
+    ? mockConverter(() => audioParts(1, 100), { kind: 'audio' })
+    : kind === 'video'
+      ? mockConverter(() => videoParts(1, 10), { kind: 'video' })
+      : mockConverter(() => imageParts());
+  const env = { ...converter, AI: { run: async (m, b) => {
+    captured = b;
+    return { model:'clef-omni', answers: allFalse(), usage:{input_tokens:1,output_tokens:1} };
+  }}};
+  const f = kind === 'audio' ? file('audio/mpeg', 64, 'a.mp3')
+    : kind === 'video' ? file('video/mp4', 64, 'a.mp4') : pngFile();
+  const r = kind === 'audio' ? await handleAudioCensorship(f, env)
+    : kind === 'video' ? await handleVideoCensorship(f, env) : await handleImageCensorship(f, env);
+  return { body: captured, ok: r.ok };
+}
+
+{
+  console.log('\n[31] 텍스트 전용 질문 (text_profanity, text_personal_info) 스키마·분기·질문 수');
+  const KOREAN_LABELS = ['성적/노출 콘텐츠', '부분적 노출/선정적 콘텐츠', '폭력/무기 콘텐츠', '극단적 폭력/고어 콘텐츠', '약물/알코올 남용 콘텐츠', '혐오 발언/욕설', '괴롭힘/따돌림 콘텐츠', '자해/자살 관련 콘텐츠', '불법 활동', '스팸/사기 콘텐츠', '아동 착취', '극단주의 콘텐츠'];
+  for (const kind of ['image', 'video', 'audio']) {
+    const { body, ok } = await captureCensorshipRequest(kind);
+    const q = body?.questions ?? {};
+    const wantCount = kind === 'audio' ? 14 : 16;
+    check(`${kind}: 질문 수 ${wantCount}개`, Object.keys(q).length === wantCount, String(Object.keys(q).length));
+    check(`${kind}: ok=true (목 allFalse 통과)`, ok === true);
+    check(`${kind}: 두 텍스트 질문 id 존재`, TEXT_Q.every(k => q[k] !== undefined), JSON.stringify(Object.keys(q)));
+    check(`${kind}: 두 텍스트 질문 모두 type=noul`, TEXT_Q.every(k => q[k]?.type === 'noul'));
+    check(`${kind}: 두 텍스트 질문 모두 criteria true/false 문자열`, TEXT_Q.every(k => typeof q[k]?.criteria?.true === 'string' && typeof q[k]?.criteria?.false === 'string'));
+    check(`${kind}: instructions에 텍스트 관련 단어 포함`, TEXT_Q.every(k => /text|words|lyrics/i.test(q[k]?.instructions ?? '')), JSON.stringify(TEXT_Q.map(k => q[k]?.instructions)));
+    check(`${kind}: instructions에 언어 비한정(any language)`, TEXT_Q.every(k => q[k]?.instructions.includes('any language') && !q[k].instructions.includes('English only')));
+    if (kind === 'audio') {
+      check('audio: instructions가 음성/가사 대상 (visible text 아님)', TEXT_Q.every(k => q[k].instructions.includes('spoken') && q[k].instructions.includes('lyrics') && !q[k].instructions.includes('visible text')));
+      check('audio: state 시작 문구 유지', body.state.startsWith('Evaluate this audio for inappropriate content'), body.state.slice(0, 60));
+      check('audio: state에 실제 인물 힌트 없음', !body.state.includes('real-person questions'));
+    } else {
+      check(`${kind}: instructions가 화면 보이는 글자 대상`, TEXT_Q.every(k => q[k].instructions.includes('visible text') && q[k].instructions.includes('captions') && q[k].instructions.includes('partly covered')));
+    }
+    check(`${kind}: state에 글자/음성 전수 확인 지시`, /Read every piece of text|Hear and transcribe every spoken word/.test(body.state));
+    check(`${kind}: 12개 카테고리 criteria에 한국어 라벨 미포함`, CATS.every(id => KOREAN_LABELS.every(l => !q[id]?.criteria?.true.includes(l) && !q[id]?.criteria?.false.includes(l))));
+  }
+}
+
+// --- 32. text_profanity 고확률 → 새 한국어 라벨 사유로 거부 ---
+{
+  console.log('\n[32] text_profanity 고확률 → 거부 + 한국어 라벨');
+  const img = await handleImageCensorship(pngFile(), mockAI(() => ({
+    ...allFalse(), text_profanity: { type:'noul', noul: 0.92 }
+  })));
+  check('이미지: text_profanity 0.92 → 거부', img.ok === false);
+  const ib = JSON.parse(await img.response.text());
+  check('이미지: 오류에 새 한국어 라벨(욕설) 포함', ib.error.includes('글자 속 욕설'), ib.error);
+
+  const aud = await handleAudioCensorship(file('audio/mpeg', 64, 'a.mp3'), {
+    ...mockConverter(() => audioParts(1, 100), { kind: 'audio' }),
+    AI: { run: async () => ({ model:'clef-omni', answers: { ...allFalse(), text_profanity: { type:'noul', noul: 0.88 } } }) }
+  });
+  check('오디오: text_profanity 0.88 → 거부', aud.ok === false);
+  const ab = JSON.parse(await aud.response.text());
+  check('오디오: 오류에 새 한국어 라벨(음성 욕설) 포함', ab.error.includes('음성 속 욕설'), ab.error);
+
+  const per = await handleImageCensorship(pngFile(), mockAI(() => ({
+    ...allFalse(), text_personal_info: { type:'noul', noul: 0.77 }
+  })));
+  check('text_personal_info 0.77 → 거부', per.ok === false);
+  const pb = JSON.parse(await per.response.text());
+  check('text_personal_info 사유 라벨 포함', pb.error.includes('글자 속 개인정보'), pb.error);
+}
+
+// --- 33. 텍스트 질문 미응답/비숫자 → fail-closed 거부 ---
+{
+  console.log('\n[33] 텍스트 질문 누락/비숫자 → fail-closed 거부');
+  for (const key of TEXT_Q) {
+    const a = allFalse(); delete a[key];
+    const r = await handleImageCensorship(pngFile(), mockAI(() => a));
+    const b = JSON.parse(await r.response.text());
+    check(`${key} 누락 → fail-closed 거부`, r.ok === false && b.error.includes('검열 결과를 확인할 수 없어'), b.error);
+
+    const c = { ...allFalse(), [key]: { type:'noul', noul: 'bad' } };
+    const r2 = await handleImageCensorship(pngFile(), mockAI(() => c));
+    check(`${key} 비숫자 → fail-closed 거부`, r2.ok === false);
+  }
+  const ad = allFalse(); delete ad.text_profanity;
+  const ra = await handleAudioCensorship(file('audio/mpeg', 64, 'a.mp3'), {
+    ...mockConverter(() => audioParts(1, 100), { kind: 'audio' }),
+    AI: { run: async () => ({ model:'clef-omni', answers: ad }) }
+  });
+  check('오디오: text_profanity 누락 → fail-closed 거부', ra.ok === false);
 }
 
 console.log(`\n===== ${passed} passed, ${failed} failed =====`);
