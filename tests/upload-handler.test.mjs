@@ -309,5 +309,43 @@ console.log('\n[U10] 이미지 형식이어도 MIME이 video/*면 영상 경로 
   check('R2 contentType=MIME(video/mp4)', stored?.httpMetadata?.contentType === 'video/mp4', String(stored?.httpMetadata?.contentType));
 }
 
+console.log('\n[U11] 후검열 큐 전송 계약 — 기본 json contentType (옵션 인자 없음)');
+{
+  const makeQueueEnv = (send) => {
+    const env = makeEnv();
+    if (send) env.POST_CENSOR_QUEUE = { send };
+    return env;
+  };
+
+  const calls = [];
+  const env1 = makeQueueEnv((...args) => { calls.push(args); });
+  const r1 = await handleUpload(request([small('ok.png', 'image/png')]), env1);
+  const b1 = await r1.json();
+  check('단일 이미지 업로드 → send 1회 호출', r1.status === 200 && b1.success === true && calls.length === 1, `${r1.status}/${calls.length}`);
+  const firstArg = calls[0]?.[0];
+  check('send 첫 인자는 { key: 반환된 code }', firstArg !== null && typeof firstArg === 'object' && Object.keys(firstArg).length === 1 && firstArg.key === b1.codes?.[0], JSON.stringify(firstArg));
+  check('send 두 번째 인자는 undefined (옵션 없음)', calls[0]?.length === 1 && calls[0]?.[1] === undefined, String(calls[0]?.length));
+
+  const videoCalls = [];
+  const envV = makeQueueEnv((...args) => { videoCalls.push(args); });
+  await handleUpload(request([small('clip.mp4', 'video/mp4')]), envV);
+  check('영상 업로드 → send 미호출', videoCalls.length === 0, String(videoCalls.length));
+
+  const audioCalls = [];
+  const envA = makeQueueEnv((...args) => { audioCalls.push(args); });
+  await handleUpload(request([small('song.mp3', 'audio/mpeg')]), envA);
+  check('음성 업로드 → send 미호출', audioCalls.length === 0, String(audioCalls.length));
+
+  const envNoQ = makeEnv();
+  const rNoQ = await handleUpload(request([small('ok.png', 'image/png')]), envNoQ);
+  const bNoQ = await rNoQ.json();
+  check('POST_CENSOR_QUEUE 없음 → 정상 업로드 응답', rNoQ.status === 200 && bNoQ.success === true && Array.isArray(bNoQ.codes), JSON.stringify(bNoQ));
+
+  const envThrow = makeQueueEnv(async () => { throw new Error('queue down'); });
+  const rThrow = await handleUpload(request([small('ok.png', 'image/png')]), envThrow);
+  const bThrow = await rThrow.json();
+  check('send 실패 → 정상 업로드 응답(url/codes 유지)', rThrow.status === 200 && bThrow.success === true && typeof bThrow.url === 'string' && Array.isArray(bThrow.codes) && bThrow.codes.length === 1, JSON.stringify(bThrow));
+}
+
 console.log(`\n===== ${passed} passed, ${failed} failed =====`);
 process.exit(failed?1:0);

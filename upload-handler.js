@@ -60,10 +60,10 @@ function classifyUploadFile(file) {
   return { kind: 'unsupported', contentType: type };
 }
 
-async function enqueuePostCensorship(env, key, contentType) {
+async function enqueuePostCensorship(env, key) {
   if (!env.POST_CENSOR_QUEUE) return;
   try {
-    await env.POST_CENSOR_QUEUE.send({ key }, { contentType });
+    await env.POST_CENSOR_QUEUE.send({ key });
   } catch (e) {
     console.log(`[후검열 큐] 메시지 전송 실패 key=${key}:`, e);
   }
@@ -214,7 +214,7 @@ export async function handleUpload(request, env) {
       });
       console.log(`[R2 업로드] 커스텀 이름 업로드 완료: ${customName}`);
       if (classified.get(validFiles[0].file).kind === 'image') {
-        await enqueuePostCensorship(env, customName, validFiles[0].contentType);
+        await enqueuePostCensorship(env, customName);
       }
     } catch (e) {
       console.log(`[R2 업로드 실패] 커스텀 이름 업로드 오류:`, e);
@@ -242,7 +242,7 @@ export async function handleUpload(request, env) {
         });
         console.log(`[R2 업로드] ${i + 1}/${validFiles.length} - 업로드 완료: ${code}`);
         if (classified.get(file).kind === 'image') {
-          await enqueuePostCensorship(env, code, contentType);
+          await enqueuePostCensorship(env, code);
         }
       } catch (e) {
         console.log(`[R2 업로드 실패] ${index}번째 파일 업로드 오류:`, e);
@@ -627,7 +627,7 @@ export async function handleChunkUpload(request, env) {
   const finalUrl = `https://${host}/${finalKey}`;
   console.log(`[청크 업로드] 완료 (${total}청크) =>`, finalUrl);
   if (kind === 'image') {
-    await enqueuePostCensorship(env, finalKey, classifyUploadFile({ name: fileName, type: fileType }).contentType);
+    await enqueuePostCensorship(env, finalKey);
   }
 
   const uploadSuccessFiles = [{ index: 1, name: fileName, code: finalKey }];
