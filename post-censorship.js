@@ -136,12 +136,18 @@ export async function runPostCensorship(env, key) {
       max_completion_tokens: POST_MAX_COMPLETION_TOKENS
     });
 
-    if (response?.usage) {
-      console.log(`[후검열 DeepSeek usage] ${JSON.stringify(response.usage)}`);
-    }
-
     const choice = response?.choices?.[0];
     const content = choice?.message?.content;
+    console.log(`[후검열 DeepSeek 응답] ${key}: finish_reason=${choice?.finish_reason}, content 길이=${typeof content === 'string' ? content.length : 'null'}자`);
+    console.log(`[후검열 DeepSeek 응답 키] ${key}: ${JSON.stringify(Object.keys(response ?? {}))}`);
+    console.log(`[후검열 DeepSeek message 키] ${key}: ${JSON.stringify(Object.keys(choice?.message ?? {}))}`);
+    if (response?.usage) {
+      console.log(`[후검열 DeepSeek usage] ${key}: ${JSON.stringify(response.usage)}`);
+    }
+    const head = typeof content === 'string' ? content.slice(0, 3000) : '';
+    const tail = typeof content === 'string' ? content.slice(-1000) : '';
+    console.log(`[후검열 DeepSeek 원문 앞] ${key}: ${head}`);
+    console.log(`[후검열 DeepSeek 원문 뒤] ${key}: ${typeof content === 'string' && content.length > 4000 ? `...(생략 ${content.length - 4000}자)...` : ''}${tail}`);
     if (choice?.finish_reason === 'length') {
       return await failUnverifiable('DeepSeek 응답이 토큰 한도로 잘림 (finish_reason=length)');
     }
@@ -165,13 +171,21 @@ export async function runPostCensorship(env, key) {
   }
 
   console.log(`[후검열 파싱] 모델 ${POST_PARSE_MODEL}, state 길이 ${Math.min(answerText.length, POST_STATE_MAX_CHARS)}자, 질문 ${questionSet.all.length}개`);
+  const state = answerText.slice(0, POST_STATE_MAX_CHARS);
+  console.log(`[후검열 clef-flash state 앞] ${key}: ${state.slice(0, 1000)}`);
 
   try {
     const parseResponse = await env.AI.run(POST_PARSE_MODEL, {
       model: 'clef-flash',
-      state: answerText.slice(0, POST_STATE_MAX_CHARS),
+      state,
       questions
     });
+
+    if (parseResponse?.answers !== undefined) {
+      console.log(`[후검열 clef-flash 원본] ${key}: ${JSON.stringify(parseResponse?.answers)}`);
+    } else {
+      console.log(`[후검열 clef-flash 응답 키] ${key}: ${JSON.stringify(Object.keys(parseResponse ?? {}))}`);
+    }
 
     const answers = parseResponse?.answers;
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {

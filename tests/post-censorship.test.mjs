@@ -307,5 +307,42 @@ async function expectKept(label, opts) {
   check('ASSETS 정상 → replaced 반환 + placeholder 교체', r5 === 'replaced' && okAssets.calls.delete.length === 0 && (await storedBuffer(okAssets.store, okAssets.key)).equals(PLACEHOLDER_BYTES));
 }
 
+// --- 8. 진단 로깅: DeepSeek 원문 head/tail + clef-flash 원본 answers ---
+{
+  console.log('\n[8] 후검열 진단 로깅');
+  const captureLogs = async (opts) => {
+    const lines = [];
+    const originalLog = console.log;
+    console.log = (...args) => { lines.push(args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ')); };
+    try {
+      const { env, key } = makeEnv(opts);
+      const result = await runPostCensorship(env, key);
+      return { lines, result, key };
+    } finally {
+      console.log = originalLog;
+    }
+  };
+
+  const knownText = 'OVERALL: CLEAN — KNOWN_VERDICT_MARKER_123';
+  const known = await captureLogs({ deepseekText: knownText, answers: { ...allFalse(), nudity: { type: 'noul', noul: 0.73 } } });
+  check('DeepSeek 원문 앞 로그에 알려진 텍스트 포함', known.lines.some(l => l.includes('[후검열 DeepSeek 원문 앞]') && l.includes(knownText)));
+  check('clef-flash 원본 로그에 mock noul 값(0.73) 포함', known.lines.some(l => l.includes('[후검열 clef-flash 원본]') && l.includes('0.73')));
+
+  const longContent = 'H'.repeat(3500) + 'M'.repeat(1000) + 'T'.repeat(500);
+  const longRun = await captureLogs({ deepseekText: longContent });
+  const headLine = longRun.lines.find(l => l.includes('[후검열 DeepSeek 원문 앞]'));
+  const tailLine = longRun.lines.find(l => l.includes('[후검열 DeepSeek 원문 뒤]'));
+  check('4000자 초과 content tail 로그에 (생략 마커 포함', Boolean(tailLine && tailLine.includes('...(생략')));
+  check('원문 앞 로그 본문이 정확히 3000자', headLine === `[후검열 DeepSeek 원문 앞] ${longRun.key}: ${longContent.slice(0, 3000)}` && longContent.slice(0, 3000).length === 3000);
+
+  const truncatedRun = await captureLogs({ deepseekText: 'PARTIAL_VERDICT_BEFORE_CUT', finishReason: 'length' });
+  check('finish_reason=length → reason=unverifiable 유지 + 원문 앞 로그 출력',
+    truncatedRun.result.reason === 'unverifiable'
+    && truncatedRun.lines.some(l => l.includes('[후검열 DeepSeek 원문 앞]') && l.includes('PARTIAL_VERDICT_BEFORE_CUT')));
+
+  check('모든 캡처 로그에 base64 문자열 미포함',
+    [...known.lines, ...longRun.lines, ...truncatedRun.lines].every(l => !l.includes('base64')));
+}
+
 console.log(`\n===== ${passed} passed, ${failed} failed =====`);
 process.exit(failed ? 1 : 0);
