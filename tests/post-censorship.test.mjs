@@ -1,6 +1,6 @@
 // 후검열(post-censorship.js) 테스트 — env.AI / env.IMAGES / env.ASSETS / env.MEDIA_CONVERTER 목으로 검증 (네트워크 없음)
 import {
-  POST_CENSOR_MODEL, POST_PARSE_MODEL, POST_REASONING_EFFORT,
+  POST_CENSOR_MODEL, POST_PARSE_MODEL, POST_ENABLE_THINKING,
   POST_MAX_COMPLETION_TOKENS, POST_STATE_MAX_CHARS, UNVERIFIABLE_POLICY,
   runPostCensorship, neutralizeImage
 } from '../post-censorship.js';
@@ -155,9 +155,9 @@ async function expectKept(label, opts) {
 // --- 1. 상수 및 공용 질문 계약 ---
 {
   console.log('\n[1] 상수 및 getCensorshipQuestions 계약');
-  check('POST_CENSOR_MODEL', POST_CENSOR_MODEL === '@cf/deepseek-ai/deepseek-v4.1-flash-1214');
+  check('POST_CENSOR_MODEL', POST_CENSOR_MODEL === '@cf/google/gemma-4-26b-a4b-it');
   check('POST_PARSE_MODEL', POST_PARSE_MODEL === '@cf/cloudflare/clef-flash');
-  check('POST_REASONING_EFFORT', POST_REASONING_EFFORT === 'max');
+  check('POST_ENABLE_THINKING', POST_ENABLE_THINKING === true);
   check('POST_MAX_COMPLETION_TOKENS', POST_MAX_COMPLETION_TOKENS === 30000);
   check('POST_STATE_MAX_CHARS', POST_STATE_MAX_CHARS === 8000);
   check('UNVERIFIABLE_POLICY', UNVERIFIABLE_POLICY === 'keep');
@@ -187,7 +187,8 @@ async function expectKept(label, opts) {
 
   check('clean verdict → ok=true', r.ok === true && r.flagged.length === 0 && r.missing.length === 0, JSON.stringify(r));
   check('AI 호출 순서: DeepSeek → clef-flash (각 1회)', calls.ai.length === 2 && calls.ai[0].model === POST_CENSOR_MODEL && calls.ai[1].model === POST_PARSE_MODEL);
-  check('DeepSeek reasoning_effort=max', ds?.reasoning_effort === 'max');
+  check('deep request: no reasoning_effort property', ds && !('reasoning_effort' in ds));
+  check('deep request: chat_template_kwargs.enable_thinking=true', ds?.chat_template_kwargs?.enable_thinking === true);
   check('DeepSeek max_completion_tokens=30000', ds?.max_completion_tokens === 30000);
   check('DeepSeek messages 2개(system, user)', Array.isArray(ds?.messages) && ds.messages.length === 2 && ds.messages[0].role === 'system' && ds.messages[1].role === 'user');
 

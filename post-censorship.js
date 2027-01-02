@@ -1,12 +1,12 @@
 // ==============================
-// 후검열 (2차 검열: DeepSeek 정밀 판정 → clef-flash 채점)
+// 후검열 (2차 검열: 심층 판정 모델 정밀 판정 → clef-flash 채점)
 // ==============================
 
 import { getCensorshipQuestions, judgeCensorshipAnswers, prepareMediaForClef } from './censorship.js';
 
-export const POST_CENSOR_MODEL = '@cf/deepseek-ai/deepseek-v4.1-flash-1214';
+export const POST_CENSOR_MODEL = '@cf/google/gemma-4-26b-a4b-it';
 export const POST_PARSE_MODEL = '@cf/cloudflare/clef-flash';
-export const POST_REASONING_EFFORT = 'max';
+export const POST_ENABLE_THINKING = true;
 export const POST_MAX_COMPLETION_TOKENS = 30000;
 // clef-flash context is 24576 tokens and truncates the TAIL of state, so keep the head (verdict summary)
 export const POST_STATE_MAX_CHARS = 8000;
@@ -116,9 +116,9 @@ export async function runPostCensorship(env, key) {
     return await failUnverifiable(`미디어 준비 예외: ${e.message}`);
   }
 
-  console.log(`[후검열 요청] ${key}: 모델 ${POST_CENSOR_MODEL}, reasoning_effort=${POST_REASONING_EFFORT}, max_completion_tokens=${POST_MAX_COMPLETION_TOKENS}`);
+  console.log(`[후검열 요청] ${key}: 모델 ${POST_CENSOR_MODEL}, enable_thinking=${POST_ENABLE_THINKING}, max_completion_tokens=${POST_MAX_COMPLETION_TOKENS}`);
 
-  // 1단계: DeepSeek 정밀 판정 (이미지 → 판정 텍스트)
+  // 1단계: 심층 판정 모델 정밀 판정 (이미지 → 판정 텍스트)
   let answerText;
   try {
     const response = await env.AI.run(POST_CENSOR_MODEL, {
@@ -132,7 +132,7 @@ export async function runPostCensorship(env, key) {
           ]
         }
       ],
-      reasoning_effort: POST_REASONING_EFFORT,
+      chat_template_kwargs: { enable_thinking: POST_ENABLE_THINKING },
       max_completion_tokens: POST_MAX_COMPLETION_TOKENS
     });
 
