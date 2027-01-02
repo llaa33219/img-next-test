@@ -3,8 +3,26 @@
   "name": "img-next",
   "main": "_worker.js",
   "compatibility_date": "2026-12-13",
+  // 관측성 전부 켜기 — 로그·트레이스·이슈를 100% 샘플링으로 수집한다
+  // destinations(OpenTelemetry 외부 내보내기)만은 계정 측 목적지 생성이 필요해 생략했다
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true
+    },
+    "issues": {
+      "enabled": true
+    }
   },
 
   // 정적 에셋 — _worker.js가 전 라우팅을 직접 처리하므로 Worker-first 필수 (기본 asset-first면 /script.min.js 등이 Worker를 우회). binding은 env.ASSETS.fetch용.
